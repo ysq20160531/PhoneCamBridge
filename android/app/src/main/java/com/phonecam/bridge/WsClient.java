@@ -23,8 +23,8 @@ public class WsClient {
     private InputStream in;
     private Thread reader;
     private volatile boolean closed = true;
-    /** 掩码运算复用缓冲区（只在 synchronized 方法里用，无需加锁） */
-    private byte[] maskBuf = new byte[0];
+    /** 发送缓冲区复用（仅在 synchronized 方法中使用），避免每帧拆分多次 socket write */
+    private byte[] sendBuf = new byte[0];
 
     public boolean isConnected() {
         return !closed && socket != null && socket.isConnected();
@@ -77,34 +77,46 @@ public class WsClient {
         reader.start();
     }
 
-    /** 发送一帧二进制数据（客户端必须加掩码）。 */
+    /** 发送一帧二进制数据（客户端必须加掩码，单次 write 发出）。 */
     public synchronized void sendBinary(byte[] payload) throws IOException {
-        if (closed || out == null) throw new IOException("未连接");
-        int len = payload.length;
-        WsFrames.writeHeader(out, 0x2, len);
-        byte[] mask = new byte[4];
-        random.nextBytes(mask);
-        out.write(mask);
-        out.write(maskedCopy(payload, mask), 0, len);
-        out.flush();
-    }
-
-    /** 复用缓冲区做掩码运算，避免每帧都新建一个和图像同样大的数组。 */
-    private byte[] maskedCopy(byte[] payload, byte[] mask) {
-        int len = payload.length;
-        if (maskBuf.length < len) maskBuf = new byte[len];
-        for (int i = 0; i < len; i++) maskBuf[i] = (byte) (payload[i] ^ mask[i & 3]);
-        return maskBuf;
+        writeFrame(0x2, payload);
     }
 
     private synchronized void sendPong(byte[] payload) throws IOException {
         if (closed || out == null) return;
+        writeFrame(0xA, payload);
+    }
+
+    private void writeFrame(int opcode, byte[] payload) throws IOException {
+        if (closed || out == null) throw new IOException("未连接");
         int len = payload.length;
-        WsFrames.writeHeader(out, 0xA, len);
+        int hdrLen = len <= 125 ? 2 : (len <= 65535 ? 4 : 10);
+        int total = hdrLen + 4 + len;
+        if (sendBuf.length < total) sendBuf = new byte[total];
+
+        sendBuf[0] = (byte) (0x80 | (opcode & 0x0F));
+        if (len <= 125) {
+            sendBuf[1] = (byte) (0x80 | len);
+        } else if (len <= 65535) {
+            sendBuf[1] = (byte) (0x80 | 126);
+            sendBuf[2] = (byte) ((len >>> 8) & 0xFF);
+            sendBuf[3] = (byte) (len & 0xFF);
+        } else {
+            sendBuf[1] = (byte) (0x80 | 127);
+            long l = len & 0xFFFFFFFFL;
+            for (int i = 0; i < 8; i++) {
+                sendBuf[2 + i] = (byte) ((l >>> (8 * (7 - i))) & 0xFF);
+            }
+        }
+
         byte[] mask = new byte[4];
         random.nextBytes(mask);
-        out.write(mask);
-        out.write(maskedCopy(payload, mask), 0, len);
+        System.arraycopy(mask, 0, sendBuf, hdrLen, 4);
+        int off = hdrLen + 4;
+        for (int i = 0; i < len; i++) {
+            sendBuf[off + i] = (byte) (payload[i] ^ mask[i & 3]);
+        }
+        out.write(sendBuf, 0, total);
         out.flush();
     }
 

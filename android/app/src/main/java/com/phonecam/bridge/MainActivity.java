@@ -18,6 +18,8 @@ import android.hardware.camera2.CaptureRequest;
 import android.hardware.camera2.params.StreamConfigurationMap;
 import android.media.Image;
 import android.media.ImageReader;
+import android.media.MediaCodec;
+import android.graphics.SurfaceTexture;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Bundle;
 import android.os.Handler;
@@ -80,12 +82,11 @@ public class MainActivity extends Activity
     /** 默认 720p：1080p30 的 H.264 约 3-5Mbps，一般 Wi-Fi 也扛得住，但先求稳 */
     private static final int DEFAULT_QUALITY_POS = 1;
     /**
-     * 预览小图单独走 JPEG（尺寸很小，编码只要几毫秒），不参与推流。
-     * 必须压得足够小：JPEG 编码耗时和像素数成正比，720p 要 ~100ms（这就是之前只有
-     * 9-10fps 的原因），480x270 只要 ~14ms，不会拖慢同一会话里的 H.264 编码。
+     * 预览小图在 H.264 模式下改走 YUV_420_888（零 JPEG 硬件阻塞，不拖慢摄像头 HAL），
+     * 尺寸取 ~480 宽并按约 15fps 节流渲染，保证推流稳在 30fps。
      */
-    private static final int PREVIEW_TARGET_W = 640;
-    private static final byte PREVIEW_JPEG_QUALITY = 55;
+    private static final int PREVIEW_TARGET_W = 480;
+    private static final long PREVIEW_MIN_INTERVAL_MS = 66;
     /**
      * 下拉框里只放短名。完整的「1920x1080 / 竖屏 1080x1920」放在右上角指标里实时显示，
      * 塞进下拉框会被截成半截字，反而难看。
@@ -130,6 +131,7 @@ public class MainActivity extends Activity
     private Handler bgHandler;
     private HandlerThread bgThread;
     private final ExecutorService executor = Executors.newCachedThreadPool();
+    private final ExecutorService previewExecutor = Executors.newSingleThreadExecutor();
     private final AtomicBoolean sending = new AtomicBoolean(false);
 
     private WsClient ws;
@@ -141,14 +143,20 @@ public class MainActivity extends Activity
     /** -1=跟随屏幕自动；0/1/2/3 = 手动强制 0/90/180/270 度 */
     private volatile int manualRotation = -1;
     private int lastCameraPos = 0, lastQualityPos = 0;
+    private volatile int selectedCameraPos = 0;
     private volatile boolean pendingReopen = false;
-    private boolean retriedLowRes = false;
+    private volatile boolean previewDisabledForCompat = false;
     private volatile boolean discoveryStop = false;
     private String lastAutoIp = "";
     private volatile String crashMessage = null;
 
     /** 预览解码节流：上一帧还没贴上屏就丢帧，避免积压导致画面越来越慢 */
     private volatile boolean previewBusy = false;
+    private volatile long lastPreviewMs = 0;
+    private int[] previewArgbBuf = new int[0];
+    private byte[] previewYBuf = new byte[0];
+    private byte[] previewUBuf = new byte[0];
+    private byte[] previewVBuf = new byte[0];
     private Bitmap lastPreview;
     /** 最近一次收到 JPEG 的时间，用来检测「会话配好了但就是没画面」 */
     private volatile long lastFrameAt = 0;
@@ -503,6 +511,8 @@ public class MainActivity extends Activity
         if (parent == cameraSpinner) {
             if (pos == lastCameraPos) return;
             lastCameraPos = pos;
+            selectedCameraPos = pos;
+            previewDisabledForCompat = false;
         } else {
             if (pos == lastQualityPos) return;
             lastQualityPos = pos;
@@ -510,7 +520,7 @@ public class MainActivity extends Activity
             targetFps = FPS[pos];
             videoBitrate = BITRATES[pos];
             bitrateCap = BITRATES[pos];
-            retriedLowRes = false;
+            previewDisabledForCompat = false;
         }
         restartCamera();
     }
@@ -543,22 +553,34 @@ public class MainActivity extends Activity
         try {
             camManager = (CameraManager) getSystemService(Context.CAMERA_SERVICE);
             String[] ids = camManager.getCameraIdList();
-            int wanted = cameraSpinner.getSelectedItemPosition() == 0
+            if (ids == null || ids.length == 0) {
+                status("未检测到可用摄像头（请检查相机权限或系统隐私开关）");
+                return;
+            }
+            int wanted = selectedCameraPos == 0
                     ? CameraCharacteristics.LENS_FACING_BACK
                     : CameraCharacteristics.LENS_FACING_FRONT;
             String chosenId = null;
+            String fallbackFacingId = null;
             for (String id : ids) {
                 CameraCharacteristics c = camManager.getCameraCharacteristics(id);
                 Integer facing = c.get(CameraCharacteristics.LENS_FACING);
                 if (facing != null && facing == wanted) {
-                    chosenId = id;
-                    isFront = wanted == CameraCharacteristics.LENS_FACING_FRONT;
-                    break;
+                    if (fallbackFacingId == null) fallbackFacingId = id;
+                    if (isBackwardCompatible(c)) {
+                        chosenId = id;
+                        break;
+                    }
                 }
             }
+            if (chosenId == null) chosenId = fallbackFacingId;
             if (chosenId == null) {
-                status("未找到对应摄像头");
-                return;
+                chosenId = ids[0];
+                CameraCharacteristics c = camManager.getCameraCharacteristics(chosenId);
+                Integer facing = c.get(CameraCharacteristics.LENS_FACING);
+                isFront = facing != null && facing == CameraCharacteristics.LENS_FACING_FRONT;
+            } else {
+                isFront = wanted == CameraCharacteristics.LENS_FACING_FRONT;
             }
             cameraId = chosenId;
             applyCaptureSize();
@@ -603,7 +625,18 @@ public class MainActivity extends Activity
         }
     }
 
-    /** 从摄像头支持的 JPEG 尺寸里挑一个最接近目标、且接近 16:9 的尺寸。 */
+    private static boolean isBackwardCompatible(CameraCharacteristics c) {
+        int[] caps = c.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES);
+        if (caps == null) return true;
+        for (int cap : caps) {
+            if (cap == CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_BACKWARD_COMPATIBLE) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** 选择摄像头支持的采集尺寸（H.264 模式优先从 MediaCodec 输出表选，避免与编码器不匹配）。 */
     private void applyCaptureSize() {
         int target = requestedWidth;
         previewW = target;
@@ -612,48 +645,42 @@ public class MainActivity extends Activity
             CameraCharacteristics c = camManager.getCameraCharacteristics(cameraId);
             StreamConfigurationMap map = c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
             if (map == null) return;
-            Size[] jpegSizes = map.getOutputSizes(ImageFormat.JPEG);
-            if (jpegSizes == null || jpegSizes.length == 0) return;
 
-            Size best = null;
-            int bestScore = Integer.MAX_VALUE;
-            for (Size s : jpegSizes) {
-                if (s.getWidth() > target * 6 / 5) continue;
-                float ratio = (float) s.getWidth() / s.getHeight();
-                int score = Math.abs(s.getWidth() - target)
-                        + (int) (Math.abs(ratio - 16f / 9f) * 3000);
-                if (score < bestScore) {
-                    bestScore = score;
-                    best = s;
-                }
+            Size[] mainSizes = useH264 ? map.getOutputSizes(MediaCodec.class) : null;
+            if (mainSizes == null || mainSizes.length == 0) {
+                mainSizes = useH264 ? map.getOutputSizes(SurfaceTexture.class) : null;
             }
-            if (best == null) {
-                // 支持的尺寸都比目标大，取最小的那个
-                for (Size s : jpegSizes) {
-                    if (best == null || s.getWidth() < best.getWidth()) best = s;
-                }
+            if (mainSizes == null || mainSizes.length == 0) {
+                mainSizes = map.getOutputSizes(ImageFormat.JPEG);
             }
+
+            Size best = pickSize(mainSizes, target, 16f / 9f);
             if (best != null) {
                 previewW = best.getWidth();
                 previewH = best.getHeight();
             }
 
-            // 预览小图：从 JPEG 尺寸里挑最接近 640 宽、且和采集同比例的一档。
-            // 这一路只给本机屏幕看，尺寸小、编码快，不影响推流。
+            // 预览小图：H.264 模式下从 YUV_420_888 选 ~480 宽（零 JPEG 硬件阻塞）
             float aspect = (float) previewW / previewH;
-            Size pv = pickSize(jpegSizes, Math.min(PREVIEW_TARGET_W, previewW), aspect);
+            Size[] pvSizes = useH264
+                    ? map.getOutputSizes(ImageFormat.YUV_420_888)
+                    : map.getOutputSizes(ImageFormat.JPEG);
+            Size pv = pickSize(pvSizes, Math.min(PREVIEW_TARGET_W, previewW), aspect);
             if (pv != null) {
                 previewReaderW = pv.getWidth();
                 previewReaderH = pv.getHeight();
+            } else {
+                previewReaderW = Math.min(480, previewW);
+                previewReaderH = Math.round(previewReaderW / aspect);
             }
             status("采集 " + previewW + "x" + previewH
-                    + " · 预览 " + previewReaderW + "x" + previewReaderH);
+                    + (previewDisabledForCompat ? " · 无预览兼容" : " · 预览 " + previewReaderW + "x" + previewReaderH));
         } catch (Exception e) {
             Log.d(TAG, "size: " + e.getMessage());
             previewW = 1280;
             previewH = 720;
-            previewReaderW = 640;
-            previewReaderH = 360;
+            previewReaderW = 480;
+            previewReaderH = 270;
         }
     }
 
@@ -711,7 +738,7 @@ public class MainActivity extends Activity
         final CameraDevice device = cameraDevice;
         if (device == null) return;
 
-        // 1) 先尝试起硬件 H.264 编码器；设备不支持就回退到逐帧 JPEG
+        // 1) 先尝试起硬件 H.264 编码器；高分辨率不支持时先降档，仍不支持再回退 JPEG
         Surface encoderSurface = null;
         if (useH264) {
             try {
@@ -722,63 +749,84 @@ public class MainActivity extends Activity
                 h264 = enc;
                 encoderSurface = enc.getSurface();
             } catch (Throwable t) {
-                Log.e(TAG, "H.264 不可用，回退 JPEG", t);
-                useH264 = false;
+                Log.e(TAG, "H.264 启动失败 (" + previewW + "x" + previewH + ")", t);
                 H264Encoder old = h264;
                 if (old != null) old.stop();
                 h264 = null;
+                if (requestedWidth > 1280) {
+                    requestedWidth = 1280;
+                    status("当前分辨率不支持 H.264，自动降到 720p 重试");
+                    restartCamera();
+                    return;
+                } else if (requestedWidth > 640) {
+                    requestedWidth = 640;
+                    status("720p 不支持 H.264，自动降到 480p 重试");
+                    restartCamera();
+                    return;
+                }
+                useH264 = false;
                 status("本机不支持 H.264 硬编，已回退 JPEG（帧率会低很多）");
             }
         }
         final Surface encSurface = encoderSurface;
         final boolean h264Mode = encSurface != null;
+        final boolean attachPreview = !h264Mode || !previewDisabledForCompat;
 
         try {
             if (imageReader != null) {
                 imageReader.close();
                 imageReader = null;
             }
-            // H.264 模式下这一路只做本机预览（小尺寸、编码快），推流走编码器；
-            // JPEG 回退模式下它就是推流源，必须是全尺寸
-            final int readerW = h264Mode ? previewReaderW : previewW;
-            final int readerH = h264Mode ? previewReaderH : previewH;
-            final ImageReader reader = ImageReader.newInstance(readerW, readerH,
-                    ImageFormat.JPEG, 2);
-            imageReader = reader;
-            reader.setOnImageAvailableListener(r -> {
-                if (myGen != cameraGeneration) {
-                    Image stale = r.acquireLatestImage();
-                    if (stale != null) stale.close();
-                    return;
-                }
-                Image img = r.acquireLatestImage();
-                if (img == null) return;
-                byte[] jpeg;
-                try {
-                    ByteBuffer buf = img.getPlanes()[0].getBuffer();
-                    jpeg = new byte[buf.remaining()];
-                    buf.get(jpeg);
-                } catch (Exception e) {
-                    Log.d(TAG, "read jpeg: " + e.getMessage());
+            ImageReader reader = null;
+            if (attachPreview) {
+                // H.264 模式用 YUV_420_888（零 JPEG 硬件阻塞）；JPEG 回退模式用全尺寸 JPEG
+                final int readerW = h264Mode ? previewReaderW : previewW;
+                final int readerH = h264Mode ? previewReaderH : previewH;
+                final int readerFmt = h264Mode ? ImageFormat.YUV_420_888 : ImageFormat.JPEG;
+                reader = ImageReader.newInstance(readerW, readerH, readerFmt, 2);
+                imageReader = reader;
+                reader.setOnImageAvailableListener(r -> {
+                    Image img = r.acquireLatestImage();
+                    if (img == null) return;
+                    if (myGen != cameraGeneration) {
+                        img.close();
+                        return;
+                    }
+                    final int rot = manualRotation >= 0 ? manualRotation : rotationCode;
+                    if (h264Mode) {
+                        long now = System.currentTimeMillis();
+                        if (previewBusy || now - lastPreviewMs < PREVIEW_MIN_INTERVAL_MS) {
+                            img.close();
+                            return;
+                        }
+                        lastPreviewMs = now;
+                        scheduleYuvPreview(img, rot);
+                        return;
+                    }
+                    byte[] jpeg;
+                    try {
+                        ByteBuffer buf = img.getPlanes()[0].getBuffer();
+                        jpeg = new byte[buf.remaining()];
+                        buf.get(jpeg);
+                    } catch (Exception e) {
+                        Log.d(TAG, "read jpeg: " + e.getMessage());
+                        img.close();
+                        return;
+                    }
                     img.close();
-                    return;
-                }
-                img.close();
 
-                final int rot = manualRotation >= 0 ? manualRotation : rotationCode;
-                updatePreview(jpeg, rot);
-                // 只有 JPEG 回退模式才从这里推流；H.264 模式走 onEncodedFrame
-                if (!h264Mode) {
+                    updatePreview(jpeg, rot);
                     markFrameArrived();
                     if (streaming && ws != null && ws.isConnected()) {
                         sendJpeg(jpeg, rot);
                     }
-                }
-            }, bgHandler);
+                }, bgHandler);
+            }
 
+            final Surface previewSurface = reader != null ? reader.getSurface() : null;
             java.util.List<Surface> targets = new java.util.ArrayList<>(2);
             if (h264Mode) targets.add(encSurface);
-            targets.add(reader.getSurface());
+            if (previewSurface != null) targets.add(previewSurface);
 
             device.createCaptureSession(targets,
                     new CameraCaptureSession.StateCallback() {
@@ -794,13 +842,14 @@ public class MainActivity extends Activity
                                         h264Mode ? CameraDevice.TEMPLATE_RECORD
                                                  : CameraDevice.TEMPLATE_PREVIEW);
                                 if (h264Mode) b.addTarget(encSurface);
-                                b.addTarget(reader.getSurface());
+                                if (previewSurface != null) b.addTarget(previewSurface);
                                 b.set(CaptureRequest.CONTROL_AF_MODE,
                                         CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE);
-                                b.set(CaptureRequest.JPEG_QUALITY,
-                                        h264Mode ? PREVIEW_JPEG_QUALITY : (byte) 75);
+                                if (!h264Mode) {
+                                    b.set(CaptureRequest.JPEG_QUALITY, (byte) 75);
+                                }
                                 reqBuilder = b;
-                                // 固定 FPS 范围在部分机型上不被支持，从设备支持列表里挑最接近的
+                                // 优先选 upper 最接近 targetFps 且 lower 最高的帧率档（如 [30,30] > [7,30]）
                                 Range<Integer> fpsRange = null;
                                 try {
                                     CameraCharacteristics cc =
@@ -810,9 +859,10 @@ public class MainActivity extends Activity
                                     if (ranges != null) {
                                         int best = Integer.MAX_VALUE;
                                         for (Range<Integer> r : ranges) {
-                                            int d = Math.abs(r.getUpper() - targetFps);
-                                            if (d < best) {
-                                                best = d;
+                                            int score = Math.abs(r.getUpper() - targetFps) * 1000
+                                                    - r.getLower();
+                                            if (score < best) {
+                                                best = score;
                                                 fpsRange = r;
                                             }
                                         }
@@ -834,18 +884,11 @@ public class MainActivity extends Activity
                                         ? "就绪（H.264 " + previewW + "x" + previewH
                                           + "@" + targetFps + "），等待推流"
                                         : "就绪（JPEG 回退），等待推流");
-                                // 看门狗：3 秒内一帧都没来，说明这台机器不认这个组合，自动降档
+                                // 看门狗：3 秒内一帧都没来，自动降档或切无预览兼容模式
                                 bgHandler.postDelayed(() -> {
                                     if (myGen != cameraGeneration) return;
                                     if (System.currentTimeMillis() - lastFrameAt < 2500) return;
-                                    if (!retriedLowRes && previewW > 1280) {
-                                        retriedLowRes = true;
-                                        requestedWidth = 1280;
-                                        status("3 秒无画面，自动降到 1280x720 重试");
-                                        restartCamera();
-                                    } else {
-                                        status("摄像头没有画面输出，点「重新打开摄像头」或换低一档清晰度");
-                                    }
+                                    fallbackSession(h264Mode, "3 秒无画面");
                                 }, 3000);
                             } catch (Exception e) {
                                 status("预览失败：" + e.getMessage());
@@ -856,19 +899,33 @@ public class MainActivity extends Activity
                         public void onConfigureFailed(CameraCaptureSession s) {
                             s.close();
                             if (myGen != cameraGeneration) return;
-                            // 某些机型不支持该组合，自动降一档重试一次
-                            if (!retriedLowRes && previewW > 1280) {
-                                retriedLowRes = true;
-                                requestedWidth = 1280;
-                                status("当前分辨率不支持，自动降到 1280x720 重试");
-                                restartCamera();
-                            } else {
-                                status("摄像头会话配置失败，请换一档清晰度或重启 App");
-                            }
+                            fallbackSession(h264Mode, "会话配置失败");
                         }
                     }, bgHandler);
         } catch (CameraAccessException e) {
             status("会话异常：" + e.getMessage());
+        }
+    }
+
+    private void fallbackSession(boolean h264Mode, String reason) {
+        if (requestedWidth > 1280) {
+            requestedWidth = 1280;
+            status(reason + "，自动降到 720p 重试");
+            restartCamera();
+        } else if (h264Mode && !previewDisabledForCompat) {
+            previewDisabledForCompat = true;
+            status(reason + "，切换无本地预览兼容模式重试");
+            restartCamera();
+        } else if (requestedWidth > 960) {
+            requestedWidth = 960;
+            status(reason + "，自动降到 540p 重试");
+            restartCamera();
+        } else if (requestedWidth > 640) {
+            requestedWidth = 640;
+            status(reason + "，自动降到 480p 重试");
+            restartCamera();
+        } else {
+            status("摄像头输出异常（" + reason + "），请点「重开摄像头」或换前置/后置");
         }
     }
 
@@ -892,7 +949,99 @@ public class MainActivity extends Activity
         sendEncoded(data);
     }
 
-    /** 解码 JPEG → 顺时针旋转 → 贴到 ImageView。跑在 bgHandler 线程上。 */
+    /** 在 bgHandler 上快速拷贝 YUV 平面并立刻关闭 Image，避免阻塞 Camera2 缓冲区。 */
+    private void scheduleYuvPreview(Image img, int rot) {
+        previewBusy = true;
+        try {
+            final int w = img.getWidth();
+            final int h = img.getHeight();
+            final Image.Plane[] planes = img.getPlanes();
+            final ByteBuffer yb = planes[0].getBuffer();
+            final ByteBuffer ub = planes[1].getBuffer();
+            final ByteBuffer vb = planes[2].getBuffer();
+            final int yLen = yb.remaining();
+            final int uLen = ub.remaining();
+            final int vLen = vb.remaining();
+            if (previewYBuf.length < yLen) previewYBuf = new byte[yLen];
+            if (previewUBuf.length < uLen) previewUBuf = new byte[uLen];
+            if (previewVBuf.length < vLen) previewVBuf = new byte[vLen];
+            yb.get(previewYBuf, 0, yLen);
+            ub.get(previewUBuf, 0, uLen);
+            vb.get(previewVBuf, 0, vLen);
+            final int yRow = planes[0].getRowStride();
+            final int yPix = planes[0].getPixelStride();
+            final int uvRow = planes[1].getRowStride();
+            final int uvPix = planes[1].getPixelStride();
+            img.close();
+
+            previewExecutor.execute(() -> renderYuvPreview(
+                    w, h, yRow, yPix, yLen, uvRow, uvPix, uLen, vLen, rot));
+        } catch (Throwable t) {
+            try {
+                img.close();
+            } catch (Exception ignored) {
+            }
+            previewBusy = false;
+            Log.d(TAG, "yuv copy: " + t.getMessage());
+        }
+    }
+
+    private void renderYuvPreview(int w, int h, int yRow, int yPix, int yLen,
+                                  int uvRow, int uvPix, int uLen, int vLen, int rot) {
+        try {
+            int step = w > 360 ? 2 : 1;
+            int outW = w / step;
+            int outH = h / step;
+            int need = outW * outH;
+            if (previewArgbBuf.length < need) previewArgbBuf = new int[need];
+            int idx = 0;
+            for (int sy = 0; sy < outH; sy++) {
+                int y = sy * step;
+                int yBase = y * yRow;
+                int uvBase = (y >> 1) * uvRow;
+                for (int sx = 0; sx < outW; sx++) {
+                    int x = sx * step;
+                    int yOff = yBase + x * yPix;
+                    int uvOff = uvBase + (x >> 1) * uvPix;
+                    int yVal = yOff < yLen ? (previewYBuf[yOff] & 0xFF) - 16 : 0;
+                    if (yVal < 0) yVal = 0;
+                    int uVal = uvOff < uLen ? (previewUBuf[uvOff] & 0xFF) - 128 : 0;
+                    int vVal = uvOff < vLen ? (previewVBuf[uvOff] & 0xFF) - 128 : 0;
+                    int y1192 = 1192 * yVal;
+                    int r = y1192 + 1634 * vVal;
+                    int g = y1192 - 833 * vVal - 400 * uVal;
+                    int b = y1192 + 2066 * uVal;
+                    r = r < 0 ? 0 : (r > 262143 ? 262143 : r);
+                    g = g < 0 ? 0 : (g > 262143 ? 262143 : g);
+                    b = b < 0 ? 0 : (b > 262143 ? 262143 : b);
+                    previewArgbBuf[idx++] = 0xFF000000
+                            | ((r << 6) & 0xFF0000)
+                            | ((g >> 2) & 0xFF00)
+                            | ((b >> 10) & 0xFF);
+                }
+            }
+            Bitmap bmp = Bitmap.createBitmap(previewArgbBuf, outW, outH, Bitmap.Config.ARGB_8888);
+            Bitmap shown;
+            if (rot == 0) {
+                shown = bmp;
+            } else {
+                Matrix m = new Matrix();
+                m.setRotate(rot * 90f);
+                shown = Bitmap.createBitmap(bmp, 0, 0, outW, outH, m, true);
+            }
+            final Bitmap toShow = shown;
+            runOnUiThread(() -> {
+                previewView.setImageBitmap(toShow);
+                lastPreview = toShow;
+                previewBusy = false;
+            });
+        } catch (Throwable t) {
+            previewBusy = false;
+            Log.d(TAG, "yuv preview: " + t.getMessage());
+        }
+    }
+
+    /** 解码 JPEG → 顺时针旋转 → 贴到 ImageView。跑在 bgHandler 线程上（仅 JPEG 回退模式使用）。 */
     private void updatePreview(byte[] jpeg, int rot) {
         if (previewBusy) return; // 上一帧还没上屏，直接丢帧
         previewBusy = true;
@@ -1152,6 +1301,7 @@ public class MainActivity extends Activity
         closeCamera();
         bgThread.quitSafely();
         executor.shutdownNow();
+        previewExecutor.shutdownNow();
         super.onDestroy();
     }
 }

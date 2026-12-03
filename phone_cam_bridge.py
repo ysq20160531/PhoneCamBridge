@@ -319,6 +319,10 @@ class H264Decoder:
             return False
         try:
             self._ctx = av.CodecContext.create("h264", "r")
+            try:
+                self._ctx.flags |= av.codec.context.Flags.low_delay
+            except Exception:
+                pass
         except Exception as exc:  # pragma: no cover
             self._error = f"H.264 解码器初始化失败：{exc}"
             return False
@@ -832,7 +836,7 @@ class App:
             "fit": "cover",
             "out_w": 1080,
             "out_h": 1920,
-            "fps": 20,
+            "fps": 30,
             "use_vcam": True,
             "auto_orientation": True,
         }
@@ -891,7 +895,7 @@ class App:
         ttk.Combobox(proc, textvariable=self.res_var, values=list(RESOLUTIONS),
                      state="readonly", width=26).grid(row=1, column=1, padx=4)
         ttk.Label(proc, text="帧率：").grid(row=1, column=2, padx=(12, 0))
-        self.fps_var = tk.StringVar(value="20")
+        self.fps_var = tk.StringVar(value="30")
         ttk.Combobox(proc, textvariable=self.fps_var,
                      values=["10", "15", "20", "24", "25", "30"],
                      state="readonly", width=8).grid(row=1, column=3, sticky="w", padx=4)

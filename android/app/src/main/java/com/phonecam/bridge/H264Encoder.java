@@ -3,6 +3,7 @@ package com.phonecam.bridge;
 import android.media.MediaCodec;
 import android.media.MediaCodecInfo;
 import android.media.MediaFormat;
+import android.os.Build;
 import android.os.Bundle;
 import android.util.Log;
 import android.view.Surface;
@@ -64,6 +65,16 @@ final class H264Encoder {
         fmt.setInteger(MediaFormat.KEY_BIT_RATE, bitrate);
         fmt.setInteger(MediaFormat.KEY_FRAME_RATE, fps);
         fmt.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1); // 每秒一个关键帧，断流恢复快
+        if (Build.VERSION.SDK_INT >= 29) {
+            // 禁止 B 帧重排延迟，保证实时推流最低延迟
+            fmt.setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0);
+        }
+        if (Build.VERSION.SDK_INT >= 30) {
+            try {
+                fmt.setInteger(MediaFormat.KEY_LATENCY, 0);
+            } catch (Exception ignored) {
+            }
+        }
 
         codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
         // 优先用 VBR，画质更稳；不支持就用默认
