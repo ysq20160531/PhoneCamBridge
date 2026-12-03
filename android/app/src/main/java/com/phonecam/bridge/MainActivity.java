@@ -32,12 +32,14 @@ import android.util.Size;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.Surface;
+import android.view.TextureView;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.AdapterView;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.EditText;
+import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.Spinner;
@@ -82,11 +84,10 @@ public class MainActivity extends Activity
     /** 默认 720p：1080p30 的 H.264 约 3-5Mbps，一般 Wi-Fi 也扛得住，但先求稳 */
     private static final int DEFAULT_QUALITY_POS = 1;
     /**
-     * 预览小图在 H.264 模式下改走 YUV_420_888（零 JPEG 硬件阻塞，不拖慢摄像头 HAL），
-     * 尺寸取 ~480 宽并按约 15fps 节流渲染，保证推流稳在 30fps。
+     * 预览尺寸（H.264 模式下走 TextureView SurfaceTexture 零拷贝 GPU 预览，
+     * 属于 PRIV+PRIV 标准组合，100% 兼容各类机型且零 CPU 开销）。
      */
-    private static final int PREVIEW_TARGET_W = 480;
-    private static final long PREVIEW_MIN_INTERVAL_MS = 66;
+    private static final int PREVIEW_TARGET_W = 640;
     /**
      * 下拉框里只放短名。完整的「1920x1080 / 竖屏 1080x1920」放在右上角指标里实时显示，
      * 塞进下拉框会被截成半截字，反而难看。
@@ -107,6 +108,8 @@ public class MainActivity extends Activity
     private static final int COL_ACCENT = 0xFF2DD4A7;
     private static final int COL_STATS = 0xFF6FBF8B;
 
+    private TextureView textureView;
+    private Surface previewTextureSurface;
     private ImageView previewView;
     private TextView statusView;
     /** 右上角的实时指标：分辨率 · 帧率 · 码率 */
@@ -123,6 +126,7 @@ public class MainActivity extends Activity
     private ImageReader imageReader;
     private String cameraId;
     private boolean isFront;
+    private volatile int sensorOrientation = 90;
     /** 每次关闭摄像头就递增，异步回调里发现代次不匹配就丢弃，防止用已关闭的 device 建会话 */
     private volatile int cameraGeneration = 0;
     private int previewW = 1280, previewH = 720, targetFps = 30;
@@ -131,7 +135,6 @@ public class MainActivity extends Activity
     private Handler bgHandler;
     private HandlerThread bgThread;
     private final ExecutorService executor = Executors.newCachedThreadPool();
-    private final ExecutorService previewExecutor = Executors.newSingleThreadExecutor();
     private final AtomicBoolean sending = new AtomicBoolean(false);
 
     private WsClient ws;
@@ -150,13 +153,8 @@ public class MainActivity extends Activity
     private String lastAutoIp = "";
     private volatile String crashMessage = null;
 
-    /** 预览解码节流：上一帧还没贴上屏就丢帧，避免积压导致画面越来越慢 */
+    /** 预览解码节流（仅 JPEG 回退模式使用）：上一帧还没贴上屏就丢帧 */
     private volatile boolean previewBusy = false;
-    private volatile long lastPreviewMs = 0;
-    private int[] previewArgbBuf = new int[0];
-    private byte[] previewYBuf = new byte[0];
-    private byte[] previewUBuf = new byte[0];
-    private byte[] previewVBuf = new byte[0];
     private Bitmap lastPreview;
     /** 最近一次收到 JPEG 的时间，用来检测「会话配好了但就是没画面」 */
     private volatile long lastFrameAt = 0;
@@ -227,13 +225,52 @@ public class MainActivity extends Activity
         topBar.addView(statsView);
         root.addView(topBar);
 
-        // ---- 预览：占满剩余空间 ----
+        // ---- 预览：占满剩余空间（H.264 用 TextureView 零拷贝 GPU 预览；JPEG 回退用 ImageView） ----
+        FrameLayout previewContainer = new FrameLayout(this);
+        previewContainer.setBackgroundColor(0xFF000000);
+        previewContainer.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        textureView = new TextureView(this);
+        textureView.setSurfaceTextureListener(new TextureView.SurfaceTextureListener() {
+            @Override
+            public void onSurfaceTextureAvailable(SurfaceTexture surface, int width, int height) {
+                updateTextureTransform();
+                bgHandler.post(() -> {
+                    if (cameraDevice != null && session == null && useH264 && !previewDisabledForCompat) {
+                        createSession();
+                    }
+                });
+            }
+
+            @Override
+            public void onSurfaceTextureSizeChanged(SurfaceTexture surface, int width, int height) {
+                updateTextureTransform();
+            }
+
+            @Override
+            public boolean onSurfaceTextureDestroyed(SurfaceTexture surface) {
+                if (previewTextureSurface != null) {
+                    previewTextureSurface.release();
+                    previewTextureSurface = null;
+                }
+                return true;
+            }
+
+            @Override
+            public void onSurfaceTextureUpdated(SurfaceTexture surface) {
+            }
+        });
+        previewContainer.addView(textureView, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
         previewView = new ImageView(this);
         previewView.setScaleType(ImageView.ScaleType.FIT_CENTER);
         previewView.setBackgroundColor(0xFF000000);
-        previewView.setLayoutParams(new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
-        root.addView(previewView);
+        previewView.setVisibility(View.GONE);
+        previewContainer.addView(previewView, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        root.addView(previewContainer);
 
         // ---- 底部控制区：三行，紧凑到底 ----
         LinearLayout ctrl = new LinearLayout(this);
@@ -312,6 +349,7 @@ public class MainActivity extends Activity
             if (manualRotation > 3) manualRotation = -1;
             updateRotationCode();
             refreshOrientationText();
+            updateTextureTransform();
             rotateBtn.setText(manualRotation < 0
                     ? "旋转：自动" : "旋转：" + (manualRotation * 90) + "°");
             status("旋转 " + (rotationCode * 90) + "° 已生效");
@@ -430,7 +468,39 @@ public class MainActivity extends Activity
         updateDisplayRotation();
         updateRotationCode();
         refreshOrientationText();
+        updateTextureTransform();
         status("屏幕旋转 " + displayDegrees + "°，画面旋转 " + (rotationCode * 90) + "°");
+    }
+
+    /** 按屏幕方向与手动旋转，把 TextureView 默认拉伸画面还原为 FIT_CENTER 居中显示。 */
+    private void updateTextureTransform() {
+        if (textureView == null || !textureView.isAvailable()) return;
+        int vw = textureView.getWidth();
+        int vh = textureView.getHeight();
+        if (vw <= 0 || vh <= 0 || previewReaderW <= 0 || previewReaderH <= 0) return;
+
+        boolean sensorSwapped = (sensorOrientation == 90 || sensorOrientation == 270);
+        float natW = sensorSwapped ? previewReaderH : previewReaderW;
+        float natH = sensorSwapped ? previewReaderW : previewReaderH;
+
+        int autoRot = ((sensorOrientation - displayDegrees + 360) % 360) / 90;
+        int manualDeltaDeg = manualRotation >= 0
+                ? ((manualRotation - autoRot + 4) % 4) * 90
+                : 0;
+        int viewRotDeg = ((-displayDegrees + manualDeltaDeg) % 360 + 360) % 360;
+
+        boolean rotated = (viewRotDeg % 180) != 0;
+        float dispW = rotated ? natH : natW;
+        float dispH = rotated ? natW : natH;
+        float fitScale = Math.min(vw / dispW, vh / dispH);
+
+        float cx = vw / 2f;
+        float cy = vh / 2f;
+        Matrix m = new Matrix();
+        m.setScale(natW / vw, natH / vh, cx, cy);
+        if (viewRotDeg != 0) m.postRotate(viewRotDeg, cx, cy);
+        m.postScale(fitScale, fitScale, cx, cy);
+        textureView.setTransform(m);
     }
 
     /**
@@ -660,17 +730,17 @@ public class MainActivity extends Activity
                 previewH = best.getHeight();
             }
 
-            // 预览小图：H.264 模式下从 YUV_420_888 选 ~480 宽（零 JPEG 硬件阻塞）
+            // 预览尺寸：H.264 模式下从 SurfaceTexture 尺寸表选（PRIV+PRIV 硬件零拷贝）
             float aspect = (float) previewW / previewH;
             Size[] pvSizes = useH264
-                    ? map.getOutputSizes(ImageFormat.YUV_420_888)
+                    ? map.getOutputSizes(SurfaceTexture.class)
                     : map.getOutputSizes(ImageFormat.JPEG);
             Size pv = pickSize(pvSizes, Math.min(PREVIEW_TARGET_W, previewW), aspect);
             if (pv != null) {
                 previewReaderW = pv.getWidth();
                 previewReaderH = pv.getHeight();
             } else {
-                previewReaderW = Math.min(480, previewW);
+                previewReaderW = Math.min(640, previewW);
                 previewReaderH = Math.round(previewReaderW / aspect);
             }
             status("采集 " + previewW + "x" + previewH
@@ -717,26 +787,31 @@ public class MainActivity extends Activity
      * 直接用 {@code sensorOrientation - 屏幕旋转角}。用错公式的结果就是画面上下颠倒 180°。
      */
     private void updateRotationCode() {
+        if (camManager != null && cameraId != null) {
+            try {
+                CameraCharacteristics c = camManager.getCameraCharacteristics(cameraId);
+                Integer sensorObj = c.get(CameraCharacteristics.SENSOR_ORIENTATION);
+                if (sensorObj != null) sensorOrientation = sensorObj;
+            } catch (Exception e) {
+                Log.d(TAG, "rotation: " + e.getMessage());
+            }
+        }
         if (manualRotation >= 0) {
             rotationCode = manualRotation; // 手动覆盖优先
             return;
         }
-        if (camManager == null || cameraId == null) return;
-        try {
-            CameraCharacteristics c = camManager.getCameraCharacteristics(cameraId);
-            Integer sensorObj = c.get(CameraCharacteristics.SENSOR_ORIENTATION);
-            int sensor = sensorObj == null ? 90 : sensorObj;
-            int r = (sensor - displayDegrees + 360) % 360;
-            rotationCode = ((r % 360) + 360) % 360 / 90;
-        } catch (Exception e) {
-            Log.d(TAG, "rotation: " + e.getMessage());
-        }
+        int r = (sensorOrientation - displayDegrees + 360) % 360;
+        rotationCode = ((r % 360) + 360) % 360 / 90;
     }
 
     private void createSession() {
         final int myGen = cameraGeneration;
         final CameraDevice device = cameraDevice;
         if (device == null) return;
+        if (useH264 && !previewDisabledForCompat
+                && (textureView == null || !textureView.isAvailable())) {
+            return; // 等 onSurfaceTextureAvailable 就绪后自动触发
+        }
 
         // 1) 先尝试起硬件 H.264 编码器；高分辨率不支持时先降档，仍不支持再回退 JPEG
         Surface encoderSurface = null;
@@ -777,13 +852,27 @@ public class MainActivity extends Activity
                 imageReader.close();
                 imageReader = null;
             }
-            ImageReader reader = null;
-            if (attachPreview) {
-                // H.264 模式用 YUV_420_888（零 JPEG 硬件阻塞）；JPEG 回退模式用全尺寸 JPEG
-                final int readerW = h264Mode ? previewReaderW : previewW;
-                final int readerH = h264Mode ? previewReaderH : previewH;
-                final int readerFmt = h264Mode ? ImageFormat.YUV_420_888 : ImageFormat.JPEG;
-                reader = ImageReader.newInstance(readerW, readerH, readerFmt, 2);
+            if (previewTextureSurface != null) {
+                previewTextureSurface.release();
+                previewTextureSurface = null;
+            }
+            Surface pvSurface = null;
+            if (h264Mode) {
+                if (attachPreview && textureView != null && textureView.isAvailable()) {
+                    SurfaceTexture st = textureView.getSurfaceTexture();
+                    st.setDefaultBufferSize(previewReaderW, previewReaderH);
+                    previewTextureSurface = new Surface(st);
+                    pvSurface = previewTextureSurface;
+                    runOnUiThread(() -> {
+                        previewView.setVisibility(View.GONE);
+                        textureView.setVisibility(View.VISIBLE);
+                        updateTextureTransform();
+                    });
+                }
+            } else {
+                // JPEG 回退模式用全尺寸 JPEG ImageReader 既推流又预览
+                final ImageReader reader = ImageReader.newInstance(
+                        previewW, previewH, ImageFormat.JPEG, 2);
                 imageReader = reader;
                 reader.setOnImageAvailableListener(r -> {
                     Image img = r.acquireLatestImage();
@@ -793,16 +882,6 @@ public class MainActivity extends Activity
                         return;
                     }
                     final int rot = manualRotation >= 0 ? manualRotation : rotationCode;
-                    if (h264Mode) {
-                        long now = System.currentTimeMillis();
-                        if (previewBusy || now - lastPreviewMs < PREVIEW_MIN_INTERVAL_MS) {
-                            img.close();
-                            return;
-                        }
-                        lastPreviewMs = now;
-                        scheduleYuvPreview(img, rot);
-                        return;
-                    }
                     byte[] jpeg;
                     try {
                         ByteBuffer buf = img.getPlanes()[0].getBuffer();
@@ -821,9 +900,14 @@ public class MainActivity extends Activity
                         sendJpeg(jpeg, rot);
                     }
                 }, bgHandler);
+                pvSurface = reader.getSurface();
+                runOnUiThread(() -> {
+                    textureView.setVisibility(View.GONE);
+                    previewView.setVisibility(View.VISIBLE);
+                });
             }
 
-            final Surface previewSurface = reader != null ? reader.getSurface() : null;
+            final Surface previewSurface = pvSurface;
             java.util.List<Surface> targets = new java.util.ArrayList<>(2);
             if (h264Mode) targets.add(encSurface);
             if (previewSurface != null) targets.add(previewSurface);
@@ -947,98 +1031,6 @@ public class MainActivity extends Activity
         markFrameArrived();
         if (!streaming) return;
         sendEncoded(data);
-    }
-
-    /** 在 bgHandler 上快速拷贝 YUV 平面并立刻关闭 Image，避免阻塞 Camera2 缓冲区。 */
-    private void scheduleYuvPreview(Image img, int rot) {
-        previewBusy = true;
-        try {
-            final int w = img.getWidth();
-            final int h = img.getHeight();
-            final Image.Plane[] planes = img.getPlanes();
-            final ByteBuffer yb = planes[0].getBuffer();
-            final ByteBuffer ub = planes[1].getBuffer();
-            final ByteBuffer vb = planes[2].getBuffer();
-            final int yLen = yb.remaining();
-            final int uLen = ub.remaining();
-            final int vLen = vb.remaining();
-            if (previewYBuf.length < yLen) previewYBuf = new byte[yLen];
-            if (previewUBuf.length < uLen) previewUBuf = new byte[uLen];
-            if (previewVBuf.length < vLen) previewVBuf = new byte[vLen];
-            yb.get(previewYBuf, 0, yLen);
-            ub.get(previewUBuf, 0, uLen);
-            vb.get(previewVBuf, 0, vLen);
-            final int yRow = planes[0].getRowStride();
-            final int yPix = planes[0].getPixelStride();
-            final int uvRow = planes[1].getRowStride();
-            final int uvPix = planes[1].getPixelStride();
-            img.close();
-
-            previewExecutor.execute(() -> renderYuvPreview(
-                    w, h, yRow, yPix, yLen, uvRow, uvPix, uLen, vLen, rot));
-        } catch (Throwable t) {
-            try {
-                img.close();
-            } catch (Exception ignored) {
-            }
-            previewBusy = false;
-            Log.d(TAG, "yuv copy: " + t.getMessage());
-        }
-    }
-
-    private void renderYuvPreview(int w, int h, int yRow, int yPix, int yLen,
-                                  int uvRow, int uvPix, int uLen, int vLen, int rot) {
-        try {
-            int step = w > 360 ? 2 : 1;
-            int outW = w / step;
-            int outH = h / step;
-            int need = outW * outH;
-            if (previewArgbBuf.length < need) previewArgbBuf = new int[need];
-            int idx = 0;
-            for (int sy = 0; sy < outH; sy++) {
-                int y = sy * step;
-                int yBase = y * yRow;
-                int uvBase = (y >> 1) * uvRow;
-                for (int sx = 0; sx < outW; sx++) {
-                    int x = sx * step;
-                    int yOff = yBase + x * yPix;
-                    int uvOff = uvBase + (x >> 1) * uvPix;
-                    int yVal = yOff < yLen ? (previewYBuf[yOff] & 0xFF) - 16 : 0;
-                    if (yVal < 0) yVal = 0;
-                    int uVal = uvOff < uLen ? (previewUBuf[uvOff] & 0xFF) - 128 : 0;
-                    int vVal = uvOff < vLen ? (previewVBuf[uvOff] & 0xFF) - 128 : 0;
-                    int y1192 = 1192 * yVal;
-                    int r = y1192 + 1634 * vVal;
-                    int g = y1192 - 833 * vVal - 400 * uVal;
-                    int b = y1192 + 2066 * uVal;
-                    r = r < 0 ? 0 : (r > 262143 ? 262143 : r);
-                    g = g < 0 ? 0 : (g > 262143 ? 262143 : g);
-                    b = b < 0 ? 0 : (b > 262143 ? 262143 : b);
-                    previewArgbBuf[idx++] = 0xFF000000
-                            | ((r << 6) & 0xFF0000)
-                            | ((g >> 2) & 0xFF00)
-                            | ((b >> 10) & 0xFF);
-                }
-            }
-            Bitmap bmp = Bitmap.createBitmap(previewArgbBuf, outW, outH, Bitmap.Config.ARGB_8888);
-            Bitmap shown;
-            if (rot == 0) {
-                shown = bmp;
-            } else {
-                Matrix m = new Matrix();
-                m.setRotate(rot * 90f);
-                shown = Bitmap.createBitmap(bmp, 0, 0, outW, outH, m, true);
-            }
-            final Bitmap toShow = shown;
-            runOnUiThread(() -> {
-                previewView.setImageBitmap(toShow);
-                lastPreview = toShow;
-                previewBusy = false;
-            });
-        } catch (Throwable t) {
-            previewBusy = false;
-            Log.d(TAG, "yuv preview: " + t.getMessage());
-        }
     }
 
     /** 解码 JPEG → 顺时针旋转 → 贴到 ImageView。跑在 bgHandler 线程上（仅 JPEG 回退模式使用）。 */
@@ -1282,6 +1274,10 @@ public class MainActivity extends Activity
                 imageReader.close();
                 imageReader = null;
             }
+            if (previewTextureSurface != null) {
+                previewTextureSurface.release();
+                previewTextureSurface = null;
+            }
             if (cameraDevice != null) {
                 cameraDevice.close();
                 cameraDevice = null;
@@ -1301,7 +1297,6 @@ public class MainActivity extends Activity
         closeCamera();
         bgThread.quitSafely();
         executor.shutdownNow();
-        previewExecutor.shutdownNow();
         super.onDestroy();
     }
 }
