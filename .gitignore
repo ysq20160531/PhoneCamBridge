@@ -1,0 +1,31 @@
+# Python
+.venv/
+.venv.broken/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+
+# Local TLS certificates (auto-generated on startup)
+cert.pem
+key.pem
+
+# Android build tools, build outputs, and debug keystore
+.tools/
+android/build/
+android/android/
+*.keystore
+*.jks
+*.apk
+*.idsig
+*.ap_
+*.dex
+*.class
+
+# OS & Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.log

@@ -1,0 +1,7 @@
+opencv-python>=4.8
+numpy>=1.24
+pyvirtualcam>=0.11
+aiohttp>=3.9
+cryptography>=41
+# H.264 解码：手机端用硬件编码推流，电脑端用 PyAV 解码（自带 FFmpeg，无需另装）
+av>=12
