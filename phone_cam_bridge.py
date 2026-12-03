@@ -825,7 +825,7 @@ class App:
         self.tk = tk
         self.root = root
         root.title("PhoneCamBridge - 手机 Wi-Fi 摄像头桥接器")
-        root.geometry("1040x720")
+        root.geometry("960x480")
 
         self.cfg = {
             "source_mode": "browser",
@@ -843,13 +843,19 @@ class App:
         self.engine = FrameEngine(self.log, self.cfg)
         self.web = WebServer(self.engine, self.log, self.cfg)
 
-        main = ttk.Frame(root, padding=12)
+        main = ttk.Frame(root, padding=10)
         main.pack(fill="both", expand=True)
-        main.columnconfigure(1, weight=1)
+        main.columnconfigure(0, weight=1)
+
+        # --- 可折叠设置区（默认折叠，仅保留下方精简控制条 + 预览/日志） ---
+        self.settings_visible = False
+        self.settings_frame = ttk.Frame(main)
+        self.settings_frame.grid(row=0, column=0, sticky="ew")
+        self.settings_frame.columnconfigure(0, weight=1)
 
         # --- 输入 ---
-        inp = ttk.LabelFrame(main, text="① 视频源", padding=8)
-        inp.grid(row=0, column=0, columnspan=2, sticky="ew", pady=4)
+        inp = ttk.LabelFrame(self.settings_frame, text="① 视频源", padding=8)
+        inp.grid(row=0, column=0, sticky="ew", pady=4)
         ttk.Label(inp, text="模式：").grid(row=0, column=0)
         self.mode_var = tk.StringVar(value="浏览器推流（免安装，手机/平板通用）")
         self.source_modes = {
@@ -874,58 +880,73 @@ class App:
         self.refresh_hint()
 
         # --- 画面处理 ---
-        proc = ttk.LabelFrame(main, text="② 画面处理（横竖屏在这里改）", padding=8)
-        proc.grid(row=1, column=0, columnspan=2, sticky="ew", pady=4)
+        proc = ttk.LabelFrame(self.settings_frame, text="② 画面处理（横竖屏在这里改）", padding=8)
+        proc.grid(row=1, column=0, sticky="ew", pady=4)
         ttk.Label(proc, text="旋转：").grid(row=0, column=0)
         self.rot_var = tk.StringVar(value="逆时针 90° (270°)")
-        ttk.Combobox(proc, textvariable=self.rot_var, values=list(ROTATIONS),
-                     state="readonly", width=22).grid(row=0, column=1, padx=4)
+        rot_cb = ttk.Combobox(proc, textvariable=self.rot_var, values=list(ROTATIONS),
+                              state="readonly", width=20)
+        rot_cb.grid(row=0, column=1, padx=4)
+        rot_cb.bind("<<ComboboxSelected>>", lambda _e: self.read_config())
 
         ttk.Label(proc, text="填充：").grid(row=0, column=2, padx=(12, 0))
         self.fit_var = tk.StringVar(value="裁剪填满（无黑边，可能裁掉边缘）")
-        ttk.Combobox(proc, textvariable=self.fit_var, values=list(FIT_MODES),
-                     state="readonly", width=34).grid(row=0, column=3, padx=4)
+        fit_cb = ttk.Combobox(proc, textvariable=self.fit_var, values=list(FIT_MODES),
+                              state="readonly", width=30)
+        fit_cb.grid(row=0, column=3, padx=4)
+        fit_cb.bind("<<ComboboxSelected>>", lambda _e: self.read_config())
 
         self.mirror_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(proc, text="左右镜像（自拍模式）",
-                        variable=self.mirror_var).grid(row=0, column=4, padx=8)
+                        variable=self.mirror_var,
+                        command=self.read_config).grid(row=0, column=4, padx=8)
 
         ttk.Label(proc, text="输出分辨率：").grid(row=1, column=0, pady=6)
         self.res_var = tk.StringVar(value="1080x1920 竖屏 (9:16)")
-        ttk.Combobox(proc, textvariable=self.res_var, values=list(RESOLUTIONS),
-                     state="readonly", width=26).grid(row=1, column=1, padx=4)
+        res_cb = ttk.Combobox(proc, textvariable=self.res_var, values=list(RESOLUTIONS),
+                              state="readonly", width=22)
+        res_cb.grid(row=1, column=1, padx=4)
+        res_cb.bind("<<ComboboxSelected>>", lambda _e: self.read_config())
         ttk.Label(proc, text="帧率：").grid(row=1, column=2, padx=(12, 0))
         self.fps_var = tk.StringVar(value="30")
-        ttk.Combobox(proc, textvariable=self.fps_var,
-                     values=["10", "15", "20", "24", "25", "30"],
-                     state="readonly", width=8).grid(row=1, column=3, sticky="w", padx=4)
+        fps_cb = ttk.Combobox(proc, textvariable=self.fps_var,
+                              values=["10", "15", "20", "24", "25", "30"],
+                              state="readonly", width=8)
+        fps_cb.grid(row=1, column=3, sticky="w", padx=4)
+        fps_cb.bind("<<ComboboxSelected>>", lambda _e: self.read_config())
 
         self.vcam_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(proc, text="输出到虚拟摄像头（OBS 可直接选用）",
-                        variable=self.vcam_var).grid(row=1, column=4, padx=8)
+                        variable=self.vcam_var,
+                        command=self.read_config).grid(row=1, column=4, padx=8)
 
         self.auto_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(proc, text="自动识别手机横竖屏（原生 App 推流时生效；网页推流仍用上面的手动设置）",
-                        variable=self.auto_var).grid(row=2, column=0, columnspan=5,
-                                                     sticky="w", pady=(6, 0))
+                        variable=self.auto_var,
+                        command=self.read_config).grid(row=2, column=0, columnspan=5,
+                                                       sticky="w", pady=(6, 0))
+        self.settings_frame.grid_remove()
 
-        # --- 按钮 ---
+        # --- 精简控制条 ---
         bar = ttk.Frame(main)
-        bar.grid(row=2, column=0, columnspan=2, sticky="ew", pady=6)
+        bar.grid(row=1, column=0, sticky="ew", pady=(0, 6))
+        self.toggle_btn = ttk.Button(bar, text="设置 ▸", command=self.toggle_settings)
+        self.toggle_btn.pack(side="left")
         self.start_btn = ttk.Button(bar, text="启动", command=self.start)
-        self.start_btn.pack(side="left")
+        self.start_btn.pack(side="left", padx=(6, 0))
         self.stop_btn = ttk.Button(bar, text="停止", command=self.stop, state="disabled")
         self.stop_btn.pack(side="left", padx=6)
-        ttk.Button(bar, text="复制手机地址", command=self.copy_url).pack(side="left", padx=6)
+        ttk.Button(bar, text="复制手机地址", command=self.copy_url).pack(side="left", padx=(0, 6))
         self.status_var = tk.StringVar(value="未启动")
-        ttk.Label(bar, textvariable=self.status_var, foreground="#81c784").pack(side="left", padx=12)
+        ttk.Label(bar, textvariable=self.status_var, foreground="#81c784").pack(side="left", padx=8)
 
         # --- 预览 + 日志 ---
         bottom = ttk.Frame(main)
-        bottom.grid(row=3, column=0, columnspan=2, sticky="nsew")
-        main.rowconfigure(3, weight=1)
+        bottom.grid(row=2, column=0, sticky="nsew")
+        main.rowconfigure(2, weight=1)
         bottom.columnconfigure(0, weight=3)
         bottom.columnconfigure(1, weight=2)
+        bottom.rowconfigure(0, weight=1)
 
         prev_frame = ttk.LabelFrame(bottom, text="预览", padding=6)
         prev_frame.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
@@ -975,6 +996,20 @@ class App:
     def on_mode_change(self, event=None) -> None:
         self.cfg["source_mode"] = self.source_modes[self.mode_var.get()]
         self.refresh_hint()
+
+    def toggle_settings(self) -> None:
+        self.settings_visible = not self.settings_visible
+        if self.settings_visible:
+            self.settings_frame.grid()
+            self.toggle_btn.configure(text="收起设置 ▾")
+            if self.root.winfo_height() < 700 or self.root.winfo_width() < 1080:
+                self.root.geometry(
+                    f"{max(1080, self.root.winfo_width())}x{max(720, self.root.winfo_height())}"
+                )
+        else:
+            self.settings_frame.grid_remove()
+            self.toggle_btn.configure(text="设置 ▸")
+            self.root.geometry(f"{min(960, self.root.winfo_width())}x480")
 
     def read_config(self) -> None:
         self.cfg.update({
