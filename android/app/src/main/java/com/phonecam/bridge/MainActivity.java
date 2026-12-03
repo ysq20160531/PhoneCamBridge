@@ -21,6 +21,7 @@ import android.media.ImageReader;
 import android.media.MediaCodec;
 import android.graphics.SurfaceTexture;
 import android.graphics.drawable.GradientDrawable;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.HandlerThread;
@@ -148,7 +149,10 @@ public class MainActivity extends Activity
     private int lastCameraPos = 0, lastQualityPos = 0;
     private volatile int selectedCameraPos = 0;
     private volatile boolean pendingReopen = false;
+    private volatile boolean cameraOpening = false;
     private volatile boolean previewDisabledForCompat = false;
+    private volatile boolean activityStopped = false;
+    private volatile boolean sessionHasPreview = false;
     private volatile boolean discoveryStop = false;
     private String lastAutoIp = "";
     private volatile String crashMessage = null;
@@ -237,7 +241,8 @@ public class MainActivity extends Activity
             public void onSurfaceTextureAvailable(SurfaceTexture surface, int width, int height) {
                 updateTextureTransform();
                 bgHandler.post(() -> {
-                    if (cameraDevice != null && session == null && useH264 && !previewDisabledForCompat) {
+                    if (cameraDevice != null && useH264 && !previewDisabledForCompat
+                            && !activityStopped && (session == null || !sessionHasPreview)) {
                         createSession();
                     }
                 });
@@ -253,6 +258,9 @@ public class MainActivity extends Activity
                 if (previewTextureSurface != null) {
                     previewTextureSurface.release();
                     previewTextureSurface = null;
+                }
+                if (streaming && sessionHasPreview) {
+                    bgHandler.post(MainActivity.this::createSession);
                 }
                 return true;
             }
@@ -557,17 +565,60 @@ public class MainActivity extends Activity
     }
 
     private void ensureCameraPermission() {
-        if (checkSelfPermission(Manifest.permission.CAMERA)
-                != PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(new String[]{Manifest.permission.CAMERA}, 1);
+        boolean hasCam = checkSelfPermission(Manifest.permission.CAMERA)
+                == PackageManager.PERMISSION_GRANTED;
+        if (!hasCam) {
+            if (Build.VERSION.SDK_INT >= 33
+                    && checkSelfPermission("android.permission.POST_NOTIFICATIONS")
+                    != PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(new String[]{
+                        Manifest.permission.CAMERA, "android.permission.POST_NOTIFICATIONS"
+                }, 1);
+            } else {
+                requestPermissions(new String[]{Manifest.permission.CAMERA}, 1);
+            }
         } else {
+            if (Build.VERSION.SDK_INT >= 33
+                    && checkSelfPermission("android.permission.POST_NOTIFICATIONS")
+                    != PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 2);
+            }
             openCamera();
+        }
+    }
+
+    @Override
+    protected void onStart() {
+        super.onStart();
+        activityStopped = false;
+        if (cameraDevice != null) {
+            if (useH264 && !previewDisabledForCompat && !sessionHasPreview
+                    && textureView != null && textureView.isAvailable()) {
+                bgHandler.post(this::createSession);
+            }
+        } else if (checkSelfPermission(Manifest.permission.CAMERA)
+                == PackageManager.PERMISSION_GRANTED) {
+            openCamera();
+        }
+    }
+
+    @Override
+    protected void onStop() {
+        super.onStop();
+        activityStopped = true;
+        if (streaming) {
+            if (sessionHasPreview) {
+                bgHandler.post(this::createSession);
+            }
+        } else {
+            closeCamera();
         }
     }
 
     @Override
     public void onRequestPermissionsResult(int req, String[] perms, int[] grant) {
         super.onRequestPermissionsResult(req, perms, grant);
+        if (req == 2) return;
         if (req == 1 && grant.length > 0 && grant[0] == PackageManager.PERMISSION_GRANTED) {
             openCamera();
         } else {
@@ -618,7 +669,7 @@ public class MainActivity extends Activity
     }
 
     private void openCamera() {
-        if (cameraDevice != null) return; // 已打开就不再重复
+        if (cameraDevice != null || cameraOpening) return; // 已打开或正在打开就不再重复
         final int myGen = cameraGeneration; // 记录本次打开请求的代次
         try {
             camManager = (CameraManager) getSystemService(Context.CAMERA_SERVICE);
@@ -656,9 +707,11 @@ public class MainActivity extends Activity
             applyCaptureSize();
             updateRotationCode();
             refreshOrientationText();
+            cameraOpening = true;
             camManager.openCamera(cameraId, new CameraDevice.StateCallback() {
                 @Override
                 public void onOpened(CameraDevice device) {
+                    cameraOpening = false;
                     // 代次变了说明期间被关闭/重开过，直接关掉这个过期 device
                     if (myGen != cameraGeneration || cameraDevice != null) {
                         device.close();
@@ -670,12 +723,14 @@ public class MainActivity extends Activity
 
                 @Override
                 public void onDisconnected(CameraDevice device) {
+                    cameraOpening = false;
                     device.close();
                     if (cameraDevice == device) cameraDevice = null;
                 }
 
                 @Override
                 public void onClosed(CameraDevice device) {
+                    cameraOpening = false;
                     // 设备真正关闭后再执行挂起的重开，避免 CAMERA_IN_USE
                     if (cameraDevice == device) cameraDevice = null;
                     bgHandler.postDelayed(MainActivity.this::maybeReopen, 120);
@@ -683,6 +738,7 @@ public class MainActivity extends Activity
 
                 @Override
                 public void onError(CameraDevice device, int error) {
+                    cameraOpening = false;
                     device.close();
                     if (cameraDevice == device) cameraDevice = null;
                     if (myGen == cameraGeneration) {
@@ -691,6 +747,7 @@ public class MainActivity extends Activity
                 }
             }, bgHandler);
         } catch (CameraAccessException | SecurityException e) {
+            cameraOpening = false;
             status("摄像头异常：" + e.getMessage());
         }
     }
@@ -808,7 +865,7 @@ public class MainActivity extends Activity
         final int myGen = cameraGeneration;
         final CameraDevice device = cameraDevice;
         if (device == null) return;
-        if (useH264 && !previewDisabledForCompat
+        if (useH264 && !previewDisabledForCompat && !activityStopped
                 && (textureView == null || !textureView.isAvailable())) {
             return; // 等 onSurfaceTextureAvailable 就绪后自动触发
         }
@@ -845,9 +902,16 @@ public class MainActivity extends Activity
         }
         final Surface encSurface = encoderSurface;
         final boolean h264Mode = encSurface != null;
-        final boolean attachPreview = !h264Mode || !previewDisabledForCompat;
+        final boolean attachPreview = !h264Mode || (!previewDisabledForCompat && !activityStopped);
 
         try {
+            if (session != null) {
+                try {
+                    session.close();
+                } catch (Exception ignored) {
+                }
+                session = null;
+            }
             if (imageReader != null) {
                 imageReader.close();
                 imageReader = null;
@@ -908,6 +972,7 @@ public class MainActivity extends Activity
             }
 
             final Surface previewSurface = pvSurface;
+            sessionHasPreview = (previewSurface != null);
             java.util.List<Surface> targets = new java.util.ArrayList<>(2);
             if (h264Mode) targets.add(encSurface);
             if (previewSurface != null) targets.add(previewSurface);
@@ -964,6 +1029,10 @@ public class MainActivity extends Activity
                                 fpsWindowStart = 0;
                                 fpsFrames = 0;
                                 session.setRepeatingRequest(b.build(), null, bgHandler);
+                                if (streaming && h264Mode) {
+                                    H264Encoder curEnc = h264;
+                                    if (curEnc != null) curEnc.requestKeyFrame();
+                                }
                                 status(h264Mode
                                         ? "就绪（H.264 " + previewW + "x" + previewH
                                           + "@" + targetFps + "），等待推流"
@@ -1194,6 +1263,7 @@ public class MainActivity extends Activity
                     client.connect(ip, 8080, 4000);
                     ws = client;
                     streaming = true;
+                    StreamService.start(MainActivity.this);
                     H264Encoder enc = h264;
                     if (enc != null) {
                         // 先单独送一份 SPS/PPS：解码器拿到参数集之前，任何 slice 都会
@@ -1242,6 +1312,7 @@ public class MainActivity extends Activity
 
     private void stopStream() {
         streaming = false;
+        StreamService.stop(this);
         sendFps = 0;
         sendFrames = 0;
         sendBytesWindow = 0;
@@ -1260,6 +1331,8 @@ public class MainActivity extends Activity
 
     private void closeCamera() {
         cameraGeneration++; // 让所有进行中的异步回调失效
+        cameraOpening = false;
+        sessionHasPreview = false;
         boolean hadDevice = cameraDevice != null;
         // 先停编码器再关 session，否则 drain 线程可能拿到已释放的 Surface
         H264Encoder enc = h264;
