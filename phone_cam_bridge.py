@@ -26,8 +26,10 @@ import argparse
 import asyncio
 import datetime
 import ipaddress
+import os
 import queue
 import re
+import shutil
 import socket
 import ssl
 import subprocess
@@ -170,6 +172,252 @@ def all_local_ips() -> list[str]:
     except Exception:
         pass
     return sorted(ips)
+
+
+def _no_window_flags() -> int:
+    return getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+
+
+def find_adb() -> str | None:
+    """查找 adb 可执行文件（优先项目内置 .tools，其次 PATH 与常见 SDK 路径）。"""
+    exe = "adb.exe" if sys.platform == "win32" else "adb"
+    candidates = [BASE_DIR / ".tools" / "android" / "platform-tools" / exe]
+    which_adb = shutil.which("adb")
+    if which_adb:
+        candidates.append(Path(which_adb))
+    if sys.platform == "win32":
+        local_app = os.environ.get("LOCALAPPDATA", "")
+        if local_app:
+            candidates.append(Path(local_app) / "Android" / "Sdk" / "platform-tools" / exe)
+        candidates.append(
+            Path(r"C:\Program Files\Netease\MuMuPlayer\nx_device\12.0\shell\adb.exe")
+        )
+    for p in candidates:
+        if p.exists():
+            return str(p)
+    return None
+
+
+def parse_adb_devices(output: str) -> list[dict]:
+    """解析 `adb devices -l` 输出，区分真实 USB 设备、未授权设备与模拟器/网络设备。"""
+    devices: list[dict] = []
+    for raw in output.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("List of devices") or line.startswith("*"):
+            continue
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        serial, state = parts[0], parts[1]
+        model = ""
+        for token in parts[2:]:
+            if token.startswith("model:"):
+                model = token.split(":", 1)[1].replace("_", " ")
+                break
+        is_usb = not (serial.startswith("emulator-") or ":" in serial)
+        devices.append({
+            "serial": serial,
+            "state": state,
+            "model": model,
+            "is_usb": is_usb,
+        })
+    return devices
+
+
+def _usb_tethering_ips() -> list[tuple[str, str]]:
+    """识别 Windows USB 网络共享（RNDIS / USB Ethernet）网卡。"""
+    out: list[tuple[str, str]] = []
+    for name, ip, mask in _ipconfig_candidates():
+        if re.search(r"(rndis|usb.*ethernet|android|remote\s*ndis)", name, re.I):
+            out.append((ip, mask))
+    return out
+
+
+def is_usb_tether_peer(peer: str) -> bool:
+    """判断客户端 IP 是否来自 USB 网络共享子网。"""
+    if not peer:
+        return False
+    try:
+        addr = ipaddress.IPv4Address(peer)
+    except Exception:
+        return False
+    for ip, mask in _usb_tethering_ips():
+        try:
+            net = ipaddress.IPv4Network(f"{ip}/{mask}", strict=False)
+            if addr in net:
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def find_nvidia_broadcast() -> Path | None:
+    """查找本机 NVIDIA Broadcast 主程序。"""
+    if sys.platform != "win32":
+        return None
+    for base in (os.environ.get("ProgramFiles", r"C:\Program Files"),
+                 os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")):
+        p = Path(base) / "NVIDIA Corporation" / "NVIDIA Broadcast" / "NVIDIA Broadcast.exe"
+        if p.exists():
+            return p
+    return None
+
+
+class UsbBridge:
+    """自动发现 USB 连接的安卓手机并建立 `adb reverse` 隧道，实现有线无损推流。"""
+
+    def __init__(self, log):
+        self.log = log
+        self.adb_path: str | None = find_adb()
+        self.devices: list[dict] = []
+        self.reversed_serials: dict[str, str] = {}
+        self.unauthorized_seen: set[str] = set()
+        self.last_error: str | None = None
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._lock = threading.Lock()
+
+    @property
+    def usb_ready(self) -> bool:
+        with self._lock:
+            return bool(self.reversed_serials)
+
+    @property
+    def summary_text(self) -> str:
+        with self._lock:
+            if self.reversed_serials:
+                names = ", ".join(self.reversed_serials.values())
+                return f"USB 已就绪（{names}）"
+            if self.unauthorized_seen:
+                return "检测到 USB 手机（请在手机上允许 USB 调试）"
+            if not self.adb_path:
+                return "未找到 adb（可用 USB 网络共享或补充 platform-tools）"
+            return "未检测到 USB 手机"
+
+    def start(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self.adb_path = self.adb_path or find_adb()
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        with self._lock:
+            serials = list(self.reversed_serials)
+            self.reversed_serials.clear()
+        if self.adb_path and serials:
+            for serial in serials:
+                for port in (MJPEG_PORT, HTTPS_PORT):
+                    try:
+                        subprocess.run(
+                            [self.adb_path, "-s", serial, "reverse", "--remove", f"tcp:{port}"],
+                            capture_output=True, text=True, timeout=2,
+                            creationflags=_no_window_flags(),
+                        )
+                    except Exception:
+                        pass
+
+    def refresh_now(self) -> tuple[bool, str]:
+        self.adb_path = self.adb_path or find_adb()
+        if not self.adb_path:
+            return False, "未找到 adb.exe"
+        try:
+            res = subprocess.run(
+                [self.adb_path, "devices", "-l"],
+                capture_output=True, text=True, timeout=4,
+                creationflags=_no_window_flags(),
+            )
+            if res.returncode != 0:
+                err = (res.stderr or res.stdout or "").strip()
+                self.last_error = err
+                return False, f"adb 执行失败：{err}"
+            devs = [d for d in parse_adb_devices(res.stdout) if d["is_usb"]]
+            online: dict[str, str] = {}
+            unauth: set[str] = set()
+            for d in devs:
+                serial = d["serial"]
+                label = d["model"] or serial
+                if d["state"] == "device":
+                    online[serial] = label
+                elif d["state"] == "unauthorized":
+                    unauth.add(serial)
+
+            with self._lock:
+                self.devices = devs
+                prev = dict(self.reversed_serials)
+
+            for serial in unauth:
+                if serial not in self.unauthorized_seen:
+                    self.unauthorized_seen.add(serial)
+                    self.log("检测到 USB 手机未授权，请在手机弹框中点「允许 USB 调试」")
+            self.unauthorized_seen.intersection_update(unauth)
+
+            for serial in list(prev):
+                if serial not in online:
+                    with self._lock:
+                        self.reversed_serials.pop(serial, None)
+                    self.log(f"USB 手机已拔出：{prev[serial]}")
+
+            for serial, label in online.items():
+                if serial in prev:
+                    continue
+                ok = True
+                for port in (MJPEG_PORT, HTTPS_PORT):
+                    r = subprocess.run(
+                        [self.adb_path, "-s", serial, "reverse", f"tcp:{port}", f"tcp:{port}"],
+                        capture_output=True, text=True, timeout=4,
+                        creationflags=_no_window_flags(),
+                    )
+                    if r.returncode != 0:
+                        ok = False
+                        self.last_error = (r.stderr or r.stdout or "").strip()
+                        break
+                if ok:
+                    with self._lock:
+                        self.reversed_serials[serial] = label
+                    self.log(f"USB 隧道已就绪：{label}（127.0.0.1:{MJPEG_PORT} 无损直连）")
+
+            self.last_error = None
+            return True, self.summary_text
+        except Exception as exc:
+            self.last_error = str(exc)
+            return False, str(exc)
+
+    def _loop(self) -> None:
+        self.refresh_now()
+        while not self._stop.wait(2.0):
+            self.refresh_now()
+
+
+def resolve_output_spec(
+    frame_w: int,
+    frame_h: int,
+    cfg: dict,
+    meta: dict | None,
+) -> tuple[int, int, int, str]:
+    """计算目标旋转角、输出宽高和填充方式（兼容 NVIDIA Broadcast 横屏锁定模式）。"""
+    rotation = int(cfg.get("rotation", 0)) % 360
+    has_auto = bool(cfg.get("auto_orientation") and meta and "rotation" in meta)
+    if has_auto:
+        rotation = int(meta["rotation"]) % 360
+
+    rw, rh = (frame_h, frame_w) if (rotation // 90) % 2 == 1 else (frame_w, frame_h)
+
+    if cfg.get("nvidia_broadcast"):
+        out_w = int(cfg.get("out_w", 1920))
+        out_h = int(cfg.get("out_h", 1080))
+        if not (out_w > out_h and out_w in (1280, 1920, 2560, 3840)):
+            out_w, out_h = 1920, 1080
+        fit = cfg.get("nv_fit", "contain") if rh > rw else cfg.get("fit", "cover")
+        return rotation, out_w, out_h, fit
+
+    if has_auto:
+        out_w, out_h = (1920, 1080) if rw >= rh else (1080, 1920)
+        return rotation, out_w, out_h, cfg.get("fit", "cover")
+
+    return rotation, int(cfg.get("out_w", 1080)), int(cfg.get("out_h", 1920)), cfg.get("fit", "cover")
 
 
 def ensure_ssl_cert() -> tuple[Path, Path]:
@@ -377,11 +625,23 @@ class FrameEngine:
         self.running = False
         self.raw_q: queue.Queue = queue.Queue(maxsize=2)
         self.preview_q: queue.Queue = queue.Queue(maxsize=1)
-        self.latest_jpeg: bytes | None = None
+        self._last_out: np.ndarray | None = None
+        self._jpeg_cache: bytes | None = None
+        self._jpeg_dirty: bool = False
+        self._jpeg_override: bytes | None = None
+        self._out_lock = threading.Lock()
         self.latest_meta: dict | None = None
+        self.connection_type: str = "idle"
+        self.transport_label: str = "等待连接"
+        self.source_fps_hint: int = 0
+        self.out_size: tuple[int, int] = (
+            int(config.get("out_w", 1080)),
+            int(config.get("out_h", 1920)),
+        )
         self.thread: threading.Thread | None = None
         self.vcam = None
         self._vcam_key = None
+        self._vcam_is_bgr = False
         self.source_thread: threading.Thread | None = None
         self.cap = None
         self.last_frame_time = 0.0
@@ -396,17 +656,44 @@ class FrameEngine:
         # GUI 缩略图的目标尺寸（由界面按面板实际大小设置）
         self.preview_box = (640, 400)
 
+    @property
+    def latest_jpeg(self) -> bytes | None:
+        with self._out_lock:
+            if self._jpeg_override is not None:
+                return self._jpeg_override
+            if self._jpeg_dirty and self._last_out is not None:
+                ok, buf = cv2.imencode(
+                    ".jpg", self._last_out, [int(cv2.IMWRITE_JPEG_QUALITY), 82]
+                )
+                if ok:
+                    self._jpeg_cache = buf.tobytes()
+                self._jpeg_dirty = False
+            return self._jpeg_cache
+
+    @latest_jpeg.setter
+    def latest_jpeg(self, value: bytes | None) -> None:
+        with self._out_lock:
+            self._jpeg_override = value
+
     # ---- 输入源 ----
     def start_source(self) -> None:
         mode = self.cfg["source_mode"]
-        if mode != "browser":
+        if mode not in ("auto", "browser", "usb", "wifi"):
             self.latest_meta = None
         if mode == "browser":
             self.log("输入源：等待手机浏览器推流")
+        elif mode == "auto":
+            self.log("输入源：等待手机推流（自动识别 USB 无损 / Wi-Fi / 网页）")
+        elif mode == "usb":
+            self.log("输入源：等待手机 USB 有线无损推流")
+        elif mode == "wifi":
+            self.log("输入源：等待手机 Wi-Fi / 网页推流")
         elif mode == "url":
             self.cap = cv2.VideoCapture(self.cfg["url"], cv2.CAP_FFMPEG)
             if not self.cap.isOpened():
                 raise RuntimeError(f"无法打开视频流：{self.cfg['url']}")
+            self.connection_type = "url"
+            self.transport_label = "视频流地址"
             self.log(f"输入源已连接：{self.cfg['url']}")
             self.source_thread = threading.Thread(target=self._read_cap, daemon=True)
             self.source_thread.start()
@@ -415,6 +702,8 @@ class FrameEngine:
             self.cap = cv2.VideoCapture(idx)
             if not self.cap.isOpened():
                 raise RuntimeError(f"无法打开本地摄像头 {idx}")
+            self.connection_type = "local"
+            self.transport_label = "本地摄像头"
             self.log(f"输入源：本地摄像头 {idx}")
             self.source_thread = threading.Thread(target=self._read_cap, daemon=True)
             self.source_thread.start()
@@ -469,13 +758,41 @@ class FrameEngine:
             except Exception:
                 pass
             self.vcam = None
-        self.vcam = pyvirtualcam.Camera(width=w, height=h, fps=fps)
+        try:
+            self.vcam = pyvirtualcam.Camera(
+                width=w, height=h, fps=fps, fmt=pyvirtualcam.PixelFormat.BGR
+            )
+            self._vcam_is_bgr = True
+        except (TypeError, ValueError):
+            self.vcam = pyvirtualcam.Camera(width=w, height=h, fps=fps)
+            self._vcam_is_bgr = False
         self._vcam_key = key
         self.log(f"虚拟摄像头已启动：{self.vcam.device}  {w}x{h}@{fps}")
+
+    def _send_vcam_frame(self, bgr: np.ndarray) -> None:
+        if self.vcam is None:
+            return
+        if self._vcam_is_bgr:
+            self.vcam.send(bgr)
+        else:
+            self.vcam.send(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+
+    def _open_standby_vcam(self) -> None:
+        if not (self.cfg.get("nvidia_broadcast") and self.cfg.get("use_vcam", True)):
+            return
+        try:
+            _, w, h, _ = resolve_output_spec(1280, 720, self.cfg, None)
+            self.out_size = (w, h)
+            self._ensure_vcam(w, h, int(self.cfg.get("fps", 30)))
+            if self.vcam is not None:
+                self._send_vcam_frame(np.zeros((h, w, 3), dtype=np.uint8))
+        except Exception as exc:
+            self.log(f"虚拟摄像头待机初始化提示：{exc}")
 
     def start(self) -> None:
         self.start_source()
         self.running = True
+        self._open_standby_vcam()
         self.thread = threading.Thread(target=self._loop, daemon=True)
         self.thread.start()
         self.log("画面处理引擎已启动")
@@ -492,6 +809,9 @@ class FrameEngine:
                 pass
             self.vcam = None
         self._vcam_key = None
+        self.connection_type = "idle"
+        self.transport_label = "等待连接"
+        self.source_fps_hint = 0
         while not self.raw_q.empty():
             try:
                 self.raw_q.get_nowait()
@@ -501,57 +821,54 @@ class FrameEngine:
 
     def _loop(self) -> None:
         last_preview = 0.0
-        last_jpeg = 0.0
         while self.running:
             try:
                 frame = self.raw_q.get(timeout=0.25)
             except queue.Empty:
+                if self.cfg.get("nvidia_broadcast") and self.vcam is None:
+                    self._open_standby_vcam()
                 continue
 
-            rotation = self.cfg["rotation"]
-            w, h = self.cfg["out_w"], self.cfg["out_h"]
             meta = self.latest_meta
+            rotation, w, h, fit = resolve_output_spec(
+                frame.shape[1], frame.shape[0], self.cfg, meta
+            )
+            self.out_size = (w, h)
             if self.cfg.get("auto_orientation") and meta and "rotation" in meta:
-                rotation = int(meta["rotation"]) % 360
-                fh, fw = frame.shape[:2]
-                if (rotation // 90) % 2 == 1:
-                    fw, fh = fh, fw
-                if fw >= fh:
-                    w, h = 1920, 1080
-                else:
-                    w, h = 1080, 1920
-                auto_key = (rotation, w, h)
+                auto_key = (rotation, w, h, bool(self.cfg.get("nvidia_broadcast")))
                 if auto_key != getattr(self, "_last_auto_key", None):
                     self._last_auto_key = auto_key
-                    self.log(f"自动识别：{'横屏' if w > h else '竖屏'}，旋转 {rotation}°，输出 {w}x{h}")
+                    nv_tag = " [NV Broadcast 锁定 16:9]" if self.cfg.get("nvidia_broadcast") else ""
+                    self.log(
+                        f"自动识别：{'横屏' if w > h else '竖屏'}，旋转 {rotation}°，输出 {w}x{h}{nv_tag}"
+                    )
             try:
                 out = transform_frame(
-                    frame, rotation, self.cfg["mirror"],
-                    self.cfg["fit"], w, h,
+                    frame, rotation, self.cfg["mirror"], fit, w, h,
                 )
-                self._ensure_vcam(w, h, self.cfg["fps"])
+                base_fps = int(self.cfg.get("fps", 30))
+                vcam_fps = (
+                    base_fps
+                    if self.cfg.get("nvidia_broadcast")
+                    else max(base_fps, 60 if self.source_fps_hint >= 55 else 0)
+                )
+                self._ensure_vcam(w, h, vcam_fps)
                 if self.vcam is not None:
-                    rgb = cv2.cvtColor(out, cv2.COLOR_BGR2RGB)
-                    self.vcam.send(rgb)
-                    self.vcam.sleep_until_next_frame()
+                    self._send_vcam_frame(out)
+                    if self.cfg.get("source_mode") in ("url", "local"):
+                        self.vcam.sleep_until_next_frame()
             except Exception as exc:
                 self.log(f"画面处理/虚拟摄像头异常：{exc}")
                 time.sleep(0.5)
                 continue
 
-            now = time.time()
-            # /video（MJPEG 回环）10fps 足够，没必要每帧都重新编码 JPEG
-            if now - last_jpeg >= 0.1:
-                ok, buf = cv2.imencode(
-                    ".jpg", out, [int(cv2.IMWRITE_JPEG_QUALITY), 82]
-                )
-                if ok:
-                    self.latest_jpeg = buf.tobytes()
-                last_jpeg = now
+            with self._out_lock:
+                self._last_out = out
+                self._jpeg_dirty = True
+                self._jpeg_override = None
 
+            now = time.time()
             # GUI 缩略图走 PPM：编码几乎零成本，Tk 解码也比 PNG 快 4 倍。
-            # 之前这里用 cv2.imencode(".png") 每帧编码 1080x1920，单次就要 143ms，
-            # 直接把整条管线压到 2fps —— 这是「只有 2FPS」的真正原因。
             if now - last_preview >= 0.1:
                 self._push_preview(out)
                 last_preview = now
@@ -591,11 +908,33 @@ class FrameEngine:
 # --------------------------------------------------------------------------
 # Web 服务：手机推流页 + WebSocket 接收 + MJPEG 回环输出
 # --------------------------------------------------------------------------
+def classify_transport(request, usb_bridge: UsbBridge | None = None) -> tuple[str, str]:
+    """根据 WebSocket 查询参数、源 IP 和 USB 隧道状态识别当前连接方式。"""
+    q_transport = (request.query.get("transport", "") or "").strip().lower()
+    q_profile = (request.query.get("profile", "") or "").strip().lower()
+    peer = getattr(request, "remote", None) or ""
+
+    if q_transport == "usb":
+        return "usb", ("USB 无损" if q_profile == "lossless" else "USB 有线")
+    if q_transport == "wifi":
+        return "wifi", "Wi-Fi 无线"
+    if q_transport == "browser":
+        return "browser", "网页推流"
+
+    if peer in ("127.0.0.1", "::1") and usb_bridge is not None and usb_bridge.usb_ready:
+        return "usb", "USB 有线"
+    if is_usb_tether_peer(peer):
+        return "usb_tether", "USB 网络共享"
+    return "wifi", "Wi-Fi / 本地"
+
+
 class WebServer:
-    def __init__(self, engine: FrameEngine, log, config: dict):
+    def __init__(self, engine: FrameEngine, log, config: dict,
+                 usb_bridge: UsbBridge | None = None):
         self.engine = engine
         self.log = log
         self.cfg = config
+        self.usb_bridge = usb_bridge
         self.loop: asyncio.AbstractEventLoop | None = None
         self.thread: threading.Thread | None = None
         self.runner = None
@@ -731,10 +1070,28 @@ class WebServer:
 
     async def phone_ws(self, request):
         from aiohttp import WSMsgType, web
+        conn_type, label = classify_transport(request, self.usb_bridge)
+        peer = request.remote or "unknown"
+        source_mode = self.cfg.get("source_mode", "auto")
+
+        if source_mode == "usb" and conn_type not in ("usb", "usb_tether"):
+            self.log(f"已拒绝非 USB 连接（当前为仅 USB 模式）：{peer}")
+            return web.Response(status=403, text="USB only mode")
+        if source_mode == "wifi" and conn_type in ("usb", "usb_tether"):
+            self.log("已拒绝 USB 连接（当前为仅 Wi-Fi 模式）")
+            return web.Response(status=403, text="Wi-Fi only mode")
+
         ws = web.WebSocketResponse(max_msg_size=16 * 1024 * 1024, heartbeat=20)
         await ws.prepare(request)
         self.phone_count += 1
-        self.log("手机已连接推流")
+        try:
+            fps_hint = int(request.query.get("fps", "0") or "0")
+        except ValueError:
+            fps_hint = 0
+        self.engine.connection_type = conn_type
+        self.engine.transport_label = label
+        self.engine.source_fps_hint = fps_hint
+        self.log(f"手机已连接推流（{label}，{peer}）")
         decoder: H264Decoder | None = None
         logged_codec = None
         h264_warned = False
@@ -742,6 +1099,10 @@ class WebServer:
             async for msg in ws:
                 if msg.type == WSMsgType.BINARY:
                     codec, payload, meta = parse_phone_frame(msg.data)
+                    if meta is None and conn_type == "wifi":
+                        conn_type = "browser"
+                        self.engine.connection_type = "browser"
+                        self.engine.transport_label = "网页推流"
                     if codec != logged_codec:
                         logged_codec = codec
                         self.log("视频编码：" + ("H.264 硬件编码" if codec == "h264" else "JPEG"))
@@ -776,6 +1137,9 @@ class WebServer:
             self.phone_count = max(0, self.phone_count - 1)
             if self.phone_count == 0:
                 self.engine.latest_meta = None
+                self.engine.connection_type = "idle"
+                self.engine.transport_label = "等待连接"
+                self.engine.source_fps_hint = 0
             self.log("手机断开推流")
         return ws
 
@@ -812,6 +1176,15 @@ class WebServer:
             "phones": self.phone_count,
             "fps": round(self.engine.current_fps, 1),
             "recv_fps": round(self.engine.recv_fps, 1),
+            "connection": getattr(self.engine, "connection_type", "idle"),
+            "transport_label": getattr(self.engine, "transport_label", "等待连接"),
+            "usb_ready": bool(self.usb_bridge and self.usb_bridge.usb_ready),
+            "nvidia_broadcast": bool(self.cfg.get("nvidia_broadcast", False)),
+            "out_size": list(getattr(
+                self.engine,
+                "out_size",
+                (self.cfg.get("out_w", 1080), self.cfg.get("out_h", 1920)),
+            )),
         })
 
 
@@ -828,7 +1201,7 @@ class App:
         root.geometry("960x480")
 
         self.cfg = {
-            "source_mode": "browser",
+            "source_mode": "auto",
             "url": "http://192.168.1.100:8080/video",
             "camera_index": 0,
             "rotation": 0,
@@ -839,9 +1212,12 @@ class App:
             "fps": 30,
             "use_vcam": True,
             "auto_orientation": True,
+            "nvidia_broadcast": False,
+            "nv_fit": "contain",
         }
         self.engine = FrameEngine(self.log, self.cfg)
-        self.web = WebServer(self.engine, self.log, self.cfg)
+        self.usb = UsbBridge(self.log)
+        self.web = WebServer(self.engine, self.log, self.cfg, usb_bridge=self.usb)
 
         main = ttk.Frame(root, padding=10)
         main.pack(fill="both", expand=True)
@@ -854,12 +1230,14 @@ class App:
         self.settings_frame.columnconfigure(0, weight=1)
 
         # --- 输入 ---
-        inp = ttk.LabelFrame(self.settings_frame, text="① 视频源", padding=8)
+        inp = ttk.LabelFrame(self.settings_frame, text="① 视频源与连接方式", padding=8)
         inp.grid(row=0, column=0, sticky="ew", pady=4)
         ttk.Label(inp, text="模式：").grid(row=0, column=0)
-        self.mode_var = tk.StringVar(value="浏览器推流（免安装，手机/平板通用）")
+        self.mode_var = tk.StringVar(value="自动识别（USB 无损优先 / Wi-Fi / 网页）")
         self.source_modes = {
-            "浏览器推流（免安装，手机/平板通用）": "browser",
+            "自动识别（USB 无损优先 / Wi-Fi / 网页）": "auto",
+            "仅 USB 有线无损（ADB 隧道）": "usb",
+            "仅 Wi-Fi 无线 / 网页推流": "wifi",
             "视频流地址（IP Webcam / DroidCam / RTSP）": "url",
             "本地摄像头（测试用）": "local",
         }
@@ -868,6 +1246,14 @@ class App:
         cb.grid(row=0, column=1, sticky="w", padx=4)
         cb.bind("<<ComboboxSelected>>", self.on_mode_change)
 
+        self.usb_status_var = tk.StringVar(value=self.usb.summary_text)
+        ttk.Label(inp, textvariable=self.usb_status_var, foreground="#81c784").grid(
+            row=0, column=2, sticky="w", padx=(10, 4)
+        )
+        ttk.Button(inp, text="刷新 USB 隧道", command=self.refresh_usb).grid(
+            row=0, column=3, sticky="e", padx=4
+        )
+
         ttk.Label(inp, text="视频流地址：").grid(row=1, column=0, pady=6)
         self.url_var = tk.StringVar(value=self.cfg["url"])
         self.url_entry = ttk.Entry(inp, textvariable=self.url_var, width=70)
@@ -875,12 +1261,12 @@ class App:
 
         self.hint_var = tk.StringVar()
         hint = ttk.Label(inp, textvariable=self.hint_var, foreground="#4fc3f7",
-                         wraplength=760, justify="left")
+                         wraplength=860, justify="left")
         hint.grid(row=2, column=0, columnspan=4, sticky="w")
         self.refresh_hint()
 
-        # --- 画面处理 ---
-        proc = ttk.LabelFrame(self.settings_frame, text="② 画面处理（横竖屏在这里改）", padding=8)
+        # --- 画面处理与 NVIDIA Broadcast ---
+        proc = ttk.LabelFrame(self.settings_frame, text="② 画面处理与 NVIDIA Broadcast", padding=8)
         proc.grid(row=1, column=0, sticky="ew", pady=4)
         ttk.Label(proc, text="旋转：").grid(row=0, column=0)
         self.rot_var = tk.StringVar(value="逆时针 90° (270°)")
@@ -899,7 +1285,7 @@ class App:
         self.mirror_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(proc, text="左右镜像（自拍模式）",
                         variable=self.mirror_var,
-                        command=self.read_config).grid(row=0, column=4, padx=8)
+                        command=self.read_config).grid(row=0, column=4, padx=8, sticky="w")
 
         ttk.Label(proc, text="输出分辨率：").grid(row=1, column=0, pady=6)
         self.res_var = tk.StringVar(value="1080x1920 竖屏 (9:16)")
@@ -910,7 +1296,7 @@ class App:
         ttk.Label(proc, text="帧率：").grid(row=1, column=2, padx=(12, 0))
         self.fps_var = tk.StringVar(value="30")
         fps_cb = ttk.Combobox(proc, textvariable=self.fps_var,
-                              values=["10", "15", "20", "24", "25", "30"],
+                              values=["10", "15", "20", "24", "25", "30", "60"],
                               state="readonly", width=8)
         fps_cb.grid(row=1, column=3, sticky="w", padx=4)
         fps_cb.bind("<<ComboboxSelected>>", lambda _e: self.read_config())
@@ -918,13 +1304,40 @@ class App:
         self.vcam_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(proc, text="输出到虚拟摄像头（OBS 可直接选用）",
                         variable=self.vcam_var,
-                        command=self.read_config).grid(row=1, column=4, padx=8)
+                        command=self.read_config).grid(row=1, column=4, padx=8, sticky="w")
 
         self.auto_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(proc, text="自动识别手机横竖屏（原生 App 推流时生效；网页推流仍用上面的手动设置）",
                         variable=self.auto_var,
                         command=self.read_config).grid(row=2, column=0, columnspan=5,
-                                                       sticky="w", pady=(6, 0))
+                                                       sticky="w", pady=(4, 0))
+
+        self.nv_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            proc,
+            text="NVIDIA Broadcast 虚化模式（锁定 16:9 横屏，防 AI 抠图变形/断流）",
+            variable=self.nv_var,
+            command=self.on_nv_toggle,
+        ).grid(row=3, column=0, columnspan=3, sticky="w", pady=(6, 0))
+
+        self.nv_fit_options = {
+            "居中完整（OBS 竖屏裁两边）": "contain",
+            "裁剪填满 16:9": "cover",
+        }
+        self.nv_fit_var = tk.StringVar(value="居中完整（OBS 竖屏裁两边）")
+        nv_fit_cb = ttk.Combobox(proc, textvariable=self.nv_fit_var,
+                                 values=list(self.nv_fit_options), state="readonly", width=24)
+        nv_fit_cb.grid(row=3, column=3, padx=4, pady=(6, 0), sticky="w")
+        nv_fit_cb.bind("<<ComboboxSelected>>", lambda _e: self.read_config())
+
+        nv_exe = find_nvidia_broadcast()
+        self.nv_btn = ttk.Button(
+            proc,
+            text="启动 NVIDIA Broadcast" if nv_exe else "未检测到 NVIDIA Broadcast",
+            command=self.launch_nvidia_broadcast,
+            state="normal" if nv_exe else "disabled",
+        )
+        self.nv_btn.grid(row=3, column=4, padx=8, pady=(6, 0), sticky="w")
         self.settings_frame.grid_remove()
 
         # --- 精简控制条 ---
@@ -936,9 +1349,12 @@ class App:
         self.start_btn.pack(side="left", padx=(6, 0))
         self.stop_btn = ttk.Button(bar, text="停止", command=self.stop, state="disabled")
         self.stop_btn.pack(side="left", padx=6)
-        ttk.Button(bar, text="复制手机地址", command=self.copy_url).pack(side="left", padx=(0, 6))
+        ttk.Button(bar, text="复制地址", command=self.copy_url).pack(side="left", padx=(0, 6))
+        ttk.Checkbutton(
+            bar, text="NV Broadcast 虚化", variable=self.nv_var, command=self.on_nv_toggle
+        ).pack(side="left", padx=(4, 6))
         self.status_var = tk.StringVar(value="未启动")
-        ttk.Label(bar, textvariable=self.status_var, foreground="#81c784").pack(side="left", padx=8)
+        ttk.Label(bar, textvariable=self.status_var, foreground="#81c784").pack(side="left", padx=6)
 
         # --- 预览 + 日志 ---
         bottom = ttk.Frame(main)
@@ -979,14 +1395,14 @@ class App:
 
     def refresh_hint(self) -> None:
         ip = local_ipv4()
-        if self.cfg["source_mode"] == "browser":
+        mode = self.cfg["source_mode"]
+        if mode in ("auto", "browser", "usb", "wifi"):
             self.hint_var.set(
-                f"手机/平板浏览器打开 https://{ip}:{HTTPS_PORT}/  →  允许摄像头  →  点「开始推流」。"
-                f"首次出现证书警告属正常，请点「继续访问」。电脑和手机需在同一 Wi-Fi。\n"
-                f"推荐安装同目录原生 APK：自动发现电脑 IP，并支持横竖屏自动识别。"
+                f"USB 有线：手机插数据线并开启「USB 调试」，程序会自动建好无损直连隧道（1080p60 / 最高 28 Mbps）。\n"
+                f"Wi-Fi / 网页：App 会自动发现本机 {ip}；浏览器可打开 https://{ip}:{HTTPS_PORT}/。"
             )
             self.url_entry.configure(state="disabled")
-        elif self.cfg["source_mode"] == "url":
+        elif mode == "url":
             self.hint_var.set("填写手机摄像头 App 提供的 MJPEG/RTSP 地址，例如 IP Webcam 的 http://手机IP:8080/video")
             self.url_entry.configure(state="normal")
         else:
@@ -997,14 +1413,44 @@ class App:
         self.cfg["source_mode"] = self.source_modes[self.mode_var.get()]
         self.refresh_hint()
 
+    def refresh_usb(self) -> None:
+        ok, msg = self.usb.refresh_now()
+        self.usb_status_var.set(msg)
+        self.log(f"USB 检查：{msg}" if ok else f"USB 检查失败：{msg}")
+
+    def on_nv_toggle(self) -> None:
+        self.read_config()
+        if self.cfg["nvidia_broadcast"]:
+            self.log(
+                "已开启 NVIDIA Broadcast 虚化模式（虚拟摄像头锁定 16:9 横屏）："
+                "1) 在 NVIDIA Broadcast 摄像头选择「OBS Virtual Camera」并开启「背景虚化」 "
+                "→ 2) 在 OBS 添加「视频采集设备」选择「Camera (NVIDIA Broadcast)」"
+            )
+        else:
+            self.log("已关闭 NVIDIA Broadcast 模式（恢复自动横竖屏输出）")
+
+    def launch_nvidia_broadcast(self) -> None:
+        exe = find_nvidia_broadcast()
+        if not exe:
+            self.log("未找到 NVIDIA Broadcast，请先从官网安装")
+            return
+        try:
+            subprocess.Popen([str(exe)])
+            self.log(
+                "已启动 NVIDIA Broadcast：请将摄像头设为「OBS Virtual Camera」并开启背景虚化，"
+                "再在 OBS 中选择「Camera (NVIDIA Broadcast)」"
+            )
+        except Exception as exc:
+            self.log(f"启动 NVIDIA Broadcast 失败：{exc}")
+
     def toggle_settings(self) -> None:
         self.settings_visible = not self.settings_visible
         if self.settings_visible:
             self.settings_frame.grid()
             self.toggle_btn.configure(text="收起设置 ▾")
-            if self.root.winfo_height() < 700 or self.root.winfo_width() < 1080:
+            if self.root.winfo_height() < 760 or self.root.winfo_width() < 1120:
                 self.root.geometry(
-                    f"{max(1080, self.root.winfo_width())}x{max(720, self.root.winfo_height())}"
+                    f"{max(1120, self.root.winfo_width())}x{max(760, self.root.winfo_height())}"
                 )
         else:
             self.settings_frame.grid_remove()
@@ -1023,6 +1469,8 @@ class App:
             "use_vcam": self.vcam_var.get(),
             "auto_orientation": self.auto_var.get(),
             "source_mode": self.source_modes[self.mode_var.get()],
+            "nvidia_broadcast": self.nv_var.get(),
+            "nv_fit": self.nv_fit_options[self.nv_fit_var.get()],
         })
 
     def copy_url(self) -> None:
@@ -1036,6 +1484,7 @@ class App:
             return
         self.read_config()
         try:
+            self.usb.start()
             self.web.start()
             self.engine.start()
             self.start_btn.configure(state="disabled")
@@ -1045,12 +1494,14 @@ class App:
         except Exception as exc:
             self.log(f"启动失败：{exc}")
             self.log(traceback.format_exc())
+            self.usb.stop()
             self.web.stop()
             self.engine.stop()
 
     def stop(self) -> None:
         self.engine.stop()
         self.web.stop()
+        self.usb.stop()
         self.start_btn.configure(state="normal")
         self.stop_btn.configure(state="disabled")
         self.status_var.set("已停止")
@@ -1058,6 +1509,7 @@ class App:
     def on_close(self) -> None:
         self.engine.stop()
         self.web.stop()
+        self.usb.stop()
         self.root.destroy()
 
     def poll(self) -> None:
@@ -1073,11 +1525,17 @@ class App:
             if now - getattr(self, "_preview_err_at", 0.0) > 5:
                 self._preview_err_at = now
                 self.log(f"预览显示失败：{exc}")
+        self.usb_status_var.set(self.usb.summary_text)
         if self.engine.running:
-            self.status_var.set(
-                f"运行中  收到 {self.engine.recv_fps:.1f} fps / 输出 {self.engine.current_fps:.1f} fps  "
-                f"手机连接数 {self.web.phone_count}"
-            )
+            nv_tag = " · NV虚化" if self.cfg.get("nvidia_broadcast") else ""
+            if self.web.phone_count > 0 or self.engine.connection_type in ("url", "local"):
+                self.status_var.set(
+                    f"运行中 [{self.engine.transport_label}{nv_tag}]  "
+                    f"收到 {self.engine.recv_fps:.1f} / 输出 {self.engine.current_fps:.1f} fps"
+                )
+            else:
+                usb_hint = "USB 已就绪" if self.usb.usb_ready else f"Wi-Fi {local_ipv4()}"
+                self.status_var.set(f"等待连接 | {usb_hint}{nv_tag}")
         self.root.after(60, self.poll)
 
     def _on_preview_resize(self, ev) -> None:

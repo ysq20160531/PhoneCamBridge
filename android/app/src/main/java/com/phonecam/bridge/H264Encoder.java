@@ -36,6 +36,7 @@ final class H264Encoder {
     private final int height;
     private final int fps;
     private int bitrate;
+    private final boolean highQuality;
 
     private MediaCodec codec;
     private Surface surface;
@@ -46,10 +47,15 @@ final class H264Encoder {
     private volatile Sink sink;
 
     H264Encoder(int width, int height, int fps, int bitrate) {
+        this(width, height, fps, bitrate, false);
+    }
+
+    H264Encoder(int width, int height, int fps, int bitrate, boolean highQuality) {
         this.width = width;
         this.height = height;
         this.fps = fps;
         this.bitrate = bitrate;
+        this.highQuality = highQuality;
     }
 
     Surface getSurface() {
@@ -77,7 +83,8 @@ final class H264Encoder {
         }
 
         codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
-        // 优先用 VBR，画质更稳；不支持就用默认
+        // 优先用 VBR，画质更稳；USB 高画质模式尝试开启 High Profile
+        boolean profileSet = false;
         try {
             MediaCodecInfo.CodecCapabilities caps =
                     codec.getCodecInfo().getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC);
@@ -86,10 +93,43 @@ final class H264Encoder {
                 fmt.setInteger(MediaFormat.KEY_BITRATE_MODE,
                         MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR);
             }
+            if (highQuality && caps.profileLevels != null) {
+                int bestLevel = 0;
+                for (MediaCodecInfo.CodecProfileLevel pl : caps.profileLevels) {
+                    if (pl.profile == MediaCodecInfo.CodecProfileLevel.AVCProfileHigh
+                            && pl.level > bestLevel) {
+                        bestLevel = pl.level;
+                    }
+                }
+                if (bestLevel > 0) {
+                    fmt.setInteger(MediaFormat.KEY_PROFILE,
+                            MediaCodecInfo.CodecProfileLevel.AVCProfileHigh);
+                    fmt.setInteger(MediaFormat.KEY_LEVEL, bestLevel);
+                    profileSet = true;
+                }
+            }
         } catch (Exception ignored) {
         }
 
-        codec.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+        try {
+            codec.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+        } catch (Exception e) {
+            if (!profileSet) throw e;
+            // 部分机型声明了 High Profile 但拒绝特定配置，回退默认 Profile 重试
+            codec.release();
+            codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
+            MediaFormat fallbackFmt = MediaFormat.createVideoFormat(
+                    MediaFormat.MIMETYPE_VIDEO_AVC, width, height);
+            fallbackFmt.setInteger(MediaFormat.KEY_COLOR_FORMAT,
+                    MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
+            fallbackFmt.setInteger(MediaFormat.KEY_BIT_RATE, bitrate);
+            fallbackFmt.setInteger(MediaFormat.KEY_FRAME_RATE, fps);
+            fallbackFmt.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1);
+            if (Build.VERSION.SDK_INT >= 29) {
+                fallbackFmt.setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0);
+            }
+            codec.configure(fallbackFmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+        }
         surface = codec.createInputSurface();
         codec.start();
 

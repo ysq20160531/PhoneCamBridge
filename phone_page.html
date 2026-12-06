@@ -120,7 +120,7 @@ async function openCamera() {
 
 function openSocket() {
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-  ws = new WebSocket(`${proto}://${location.host}/ws/phone`);
+  ws = new WebSocket(`${proto}://${location.host}/ws/phone?transport=browser`);
   ws.binaryType = 'arraybuffer';
   ws.onopen = () => setStatus('已连接电脑，正在推流…', 'ok');
   ws.onclose = () => {

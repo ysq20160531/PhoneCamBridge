@@ -11,6 +11,7 @@ import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
+import java.util.concurrent.ThreadLocalRandom;
 
 /**
  * 极简 RFC6455 WebSocket 客户端（仅客户端 -> 服务端二进制帧 + 回应 ping）。
@@ -31,8 +32,13 @@ public class WsClient {
     }
 
     public void connect(String host, int port, int timeoutMs) throws IOException {
+        connect(host, port, "/ws/phone", timeoutMs);
+    }
+
+    public void connect(String host, int port, String path, int timeoutMs) throws IOException {
         close();
         Socket s = new Socket();
+        s.setSendBufferSize("127.0.0.1".equals(host) ? 1024 * 1024 : 512 * 1024);
         s.connect(new InetSocketAddress(host, port), timeoutMs);
         s.setSoTimeout(0);
         s.setTcpNoDelay(true);
@@ -40,10 +46,11 @@ public class WsClient {
         this.out = s.getOutputStream();
         this.in = s.getInputStream();
 
+        String wsPath = (path == null || path.isEmpty()) ? "/ws/phone" : path;
         byte[] nonce = new byte[16];
         random.nextBytes(nonce);
         String key = Base64.encodeToString(nonce, Base64.NO_WRAP);
-        String req = "GET /ws/phone HTTP/1.1\r\n"
+        String req = "GET " + wsPath + " HTTP/1.1\r\n"
                 + "Host: " + host + ":" + port + "\r\n"
                 + "Upgrade: websocket\r\n"
                 + "Connection: Upgrade\r\n"
@@ -110,7 +117,7 @@ public class WsClient {
         }
 
         byte[] mask = new byte[4];
-        random.nextBytes(mask);
+        ThreadLocalRandom.current().nextBytes(mask);
         System.arraycopy(mask, 0, sendBuf, hdrLen, 4);
         int off = hdrLen + 4;
         for (int i = 0; i < len; i++) {

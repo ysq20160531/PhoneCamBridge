@@ -27,6 +27,7 @@ import android.os.Handler;
 import android.os.HandlerThread;
 import android.text.InputType;
 import android.text.TextUtils;
+import android.text.method.DigitsKeyListener;
 import android.util.Log;
 import android.util.Range;
 import android.util.Size;
@@ -47,14 +48,20 @@ import android.widget.Spinner;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
+import java.net.InetSocketAddress;
+import java.net.Socket;
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.util.Collections;
 import java.util.Locale;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.TimeUnit;
 
 /**
  * 原生安卓端：Camera2 采集 → 硬件 H.264 编码 → WebSocket 推流。
@@ -77,27 +84,31 @@ public class MainActivity extends Activity
         implements AdapterView.OnItemSelectedListener, View.OnClickListener {
 
     private static final String TAG = "PhoneCamBridge";
-    private static final int[] SIZES = {1920, 1280, 960, 640};
+    private static final int[] SIZES = {1920, 1920, 1280, 960, 640};
     /** 每档清晰度对应的目标帧率 */
-    private static final int[] FPS = {30, 30, 30, 30};
-    /** 每档清晰度的 H.264 目标码率（bps）。H.264 只要 JPEG 的 1/10 左右 */
-    private static final int[] BITRATES = {5_000_000, 2_500_000, 1_500_000, 900_000};
-    /** 默认 720p：1080p30 的 H.264 约 3-5Mbps，一般 Wi-Fi 也扛得住，但先求稳 */
-    private static final int DEFAULT_QUALITY_POS = 1;
+    private static final int[] FPS = {60, 30, 30, 30, 30};
+    /** Wi-Fi 无线模式目标码率（bps） */
+    private static final int[] WIFI_BITRATES = {6_000_000, 4_500_000, 2_500_000, 1_500_000, 900_000};
+    /** USB 有线无损模式目标码率（bps，走 127.0.0.1 隧道几乎无带宽限制） */
+    private static final int[] USB_BITRATES = {28_000_000, 20_000_000, 12_000_000, 8_000_000, 5_000_000};
+    /** 默认 720p（Wi-Fi 求稳；检测到 USB 时若未手动选档会自动升至 1080p） */
+    private static final int DEFAULT_QUALITY_POS = 2;
     /**
      * 预览尺寸（H.264 模式下走 TextureView SurfaceTexture 零拷贝 GPU 预览，
      * 属于 PRIV+PRIV 标准组合，100% 兼容各类机型且零 CPU 开销）。
      */
     private static final int PREVIEW_TARGET_W = 640;
-    /**
-     * 下拉框里只放短名。完整的「1920x1080 / 竖屏 1080x1920」放在右上角指标里实时显示，
-     * 塞进下拉框会被截成半截字，反而难看。
-     */
     private static final String[] QUALITY_LABELS = {
+            "极清 1080p60",
             "超清 1080p",
             "高清 720p",
             "流畅 540p",
             "省电 480p"
+    };
+    private static final String[] CONN_LABELS = {
+            "自动(USB优先)",
+            "USB 无损",
+            "Wi-Fi 无线"
     };
 
     // ---- 界面配色（深色，尽量让预览吸走全部注意力） ----
@@ -118,6 +129,7 @@ public class MainActivity extends Activity
     private EditText ipEdit;
     private Spinner cameraSpinner;
     private Spinner qualitySpinner;
+    private Spinner connSpinner;
     private Button connectBtn;
     private Button rotateBtn;
 
@@ -131,15 +143,35 @@ public class MainActivity extends Activity
     /** 每次关闭摄像头就递增，异步回调里发现代次不匹配就丢弃，防止用已关闭的 device 建会话 */
     private volatile int cameraGeneration = 0;
     private int previewW = 1280, previewH = 720, targetFps = 30;
+    private volatile int effectiveFps = 30;
     private int requestedWidth = 1280;
 
     private Handler bgHandler;
     private HandlerThread bgThread;
     private final ExecutorService executor = Executors.newCachedThreadPool();
-    private final AtomicBoolean sending = new AtomicBoolean(false);
+
+    private static final class FrameItem {
+        final byte[] data;
+        final boolean key;
+
+        FrameItem(byte[] data, boolean key) {
+            this.data = data;
+            this.key = key;
+        }
+    }
+
+    private final ArrayBlockingQueue<FrameItem> sendQueue = new ArrayBlockingQueue<>(8);
+    private volatile Thread senderThread;
 
     private WsClient ws;
     private volatile boolean streaming = false;
+    /** 0=自动(USB优先), 1=USB 无损, 2=Wi-Fi 无线 */
+    private volatile int connMode = 0;
+    private int lastConnPos = 0;
+    private volatile boolean usbAvailable = false;
+    private volatile boolean activeTransportIsUsb = false;
+    private volatile boolean userSelectedQuality = false;
+    private boolean programmaticQualityChange = false;
     /** 屏幕相对自然方向的旋转角：0 / 90 / 180 / 270 */
     private volatile int displayDegrees = 0;
     /** 需要顺时针旋转的角度码：0/1/2/3 → 0°/90°/180°/270° */
@@ -286,16 +318,16 @@ public class MainActivity extends Activity
         ctrl.setPadding(dp(10), dp(8), dp(10), dp(10));
         ctrl.setBackgroundColor(COL_SURFACE);
 
-        // 第一行：摄像头 / 清晰度
+        // 第一行：摄像头 / 清晰度 / 连接方式
         LinearLayout row1 = new LinearLayout(this);
         row1.setOrientation(LinearLayout.HORIZONTAL);
         row1.setGravity(Gravity.CENTER_VERTICAL);
 
         cameraSpinner = new Spinner(this);
         cameraSpinner.setAdapter(new ArrayAdapter<>(this,
-                android.R.layout.simple_spinner_item, new String[]{"后置摄像头", "前置摄像头"}));
+                android.R.layout.simple_spinner_item, new String[]{"后置", "前置"}));
         cameraSpinner.setOnItemSelectedListener(this);
-        row1.addView(spinnerBox(cameraSpinner), new LinearLayout.LayoutParams(0, dp(40), 1f));
+        row1.addView(spinnerBox(cameraSpinner), new LinearLayout.LayoutParams(0, dp(40), 0.85f));
 
         qualitySpinner = new Spinner(this);
         qualitySpinner.setAdapter(new ArrayAdapter<>(this,
@@ -305,12 +337,22 @@ public class MainActivity extends Activity
         lastQualityPos = DEFAULT_QUALITY_POS;
         requestedWidth = SIZES[DEFAULT_QUALITY_POS];
         targetFps = FPS[DEFAULT_QUALITY_POS];
-        videoBitrate = BITRATES[DEFAULT_QUALITY_POS];
-        bitrateCap = BITRATES[DEFAULT_QUALITY_POS];
+        videoBitrate = WIFI_BITRATES[DEFAULT_QUALITY_POS];
+        bitrateCap = WIFI_BITRATES[DEFAULT_QUALITY_POS];
         qualitySpinner.setSelection(DEFAULT_QUALITY_POS);
-        LinearLayout.LayoutParams qLp = new LinearLayout.LayoutParams(0, dp(40), 1.35f);
-        qLp.setMarginStart(dp(8));
+        LinearLayout.LayoutParams qLp = new LinearLayout.LayoutParams(0, dp(40), 1.15f);
+        qLp.setMarginStart(dp(6));
         row1.addView(spinnerBox(qualitySpinner), qLp);
+
+        connSpinner = new Spinner(this);
+        connSpinner.setAdapter(new ArrayAdapter<>(this,
+                android.R.layout.simple_spinner_item, CONN_LABELS));
+        connSpinner.setOnItemSelectedListener(this);
+        lastConnPos = 0;
+        connSpinner.setSelection(0);
+        LinearLayout.LayoutParams connLp = new LinearLayout.LayoutParams(0, dp(40), 1.2f);
+        connLp.setMarginStart(dp(6));
+        row1.addView(spinnerBox(connSpinner), connLp);
         ctrl.addView(row1);
 
         // 第二行：电脑 IP + 推流主按钮
@@ -327,6 +369,7 @@ public class MainActivity extends Activity
         ipEdit.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
         ipEdit.setSingleLine(true);
         ipEdit.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL);
+        ipEdit.setKeyListener(DigitsKeyListener.getInstance("0123456789."));
         ipEdit.setTextColor(COL_TEXT);
         ipEdit.setHintTextColor(COL_MUTED);
         ipEdit.setPadding(dp(12), 0, dp(12), 0);
@@ -383,6 +426,7 @@ public class MainActivity extends Activity
 
         updateDisplayRotation();
         startDiscovery();
+        startUsbProbe();
         ensureCameraPermission();
     }
 
@@ -530,6 +574,90 @@ public class MainActivity extends Activity
         });
     }
 
+    private boolean isUsbTarget() {
+        if (streaming) return activeTransportIsUsb;
+        return connMode == 1 || (connMode == 0 && usbAvailable);
+    }
+
+    private int currentQualityBitrateCap() {
+        return (isUsbTarget() ? USB_BITRATES : WIFI_BITRATES)[lastQualityPos];
+    }
+
+    private void updateIpHint() {
+        runOnUiThread(() -> {
+            if (ipEdit == null) return;
+            if (connMode == 1 || (connMode == 0 && usbAvailable)) {
+                ipEdit.setHint("USB 有线直连 (127.0.0.1)");
+            } else {
+                ipEdit.setHint("电脑 IP");
+            }
+        });
+    }
+
+    private static boolean probeLocalUsbTunnel() {
+        Socket s = null;
+        try {
+            s = new Socket();
+            s.connect(new InetSocketAddress("127.0.0.1", 8080), 300);
+            s.setSoTimeout(350);
+            OutputStream os = s.getOutputStream();
+            os.write(("GET /status HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n")
+                    .getBytes(StandardCharsets.US_ASCII));
+            os.flush();
+            InputStream is = s.getInputStream();
+            byte[] buf = new byte[512];
+            int n = is.read(buf);
+            if (n > 0) {
+                String resp = new String(buf, 0, n, StandardCharsets.UTF_8);
+                return resp.contains("\"running\"");
+            }
+        } catch (Exception ignored) {
+        } finally {
+            if (s != null) {
+                try {
+                    s.close();
+                } catch (Exception ignored) {
+                }
+            }
+        }
+        return false;
+    }
+
+    private void startUsbProbe() {
+        executor.execute(() -> {
+            while (!discoveryStop) {
+                if (!streaming) {
+                    boolean found = probeLocalUsbTunnel();
+                    if (found != usbAvailable) {
+                        usbAvailable = found;
+                        updateIpHint();
+                        runOnUiThread(() -> {
+                            if (found) {
+                                if (!userSelectedQuality && lastQualityPos == DEFAULT_QUALITY_POS
+                                        && connMode != 2 && qualitySpinner != null) {
+                                    programmaticQualityChange = true;
+                                    qualitySpinner.setSelection(1); // 自动切到 1080p 超清
+                                } else {
+                                    bitrateCap = currentQualityBitrateCap();
+                                    videoBitrate = bitrateCap;
+                                }
+                                status("USB 无损通道已就绪（点击开始推流即可直连）");
+                            } else if (connMode == 0) {
+                                bitrateCap = currentQualityBitrateCap();
+                                videoBitrate = bitrateCap;
+                            }
+                        });
+                    }
+                }
+                try {
+                    Thread.sleep(2000);
+                } catch (InterruptedException ignored) {
+                    break;
+                }
+            }
+        });
+    }
+
     private void startDiscovery() {
         executor.execute(() -> {
             DatagramSocket sock = null;
@@ -634,13 +762,35 @@ public class MainActivity extends Activity
             lastCameraPos = pos;
             selectedCameraPos = pos;
             previewDisabledForCompat = false;
+        } else if (parent == connSpinner) {
+            if (pos == lastConnPos) return;
+            lastConnPos = pos;
+            connMode = pos;
+            bitrateCap = currentQualityBitrateCap();
+            videoBitrate = bitrateCap;
+            updateIpHint();
+            if (!streaming) {
+                H264Encoder enc = h264;
+                if (enc != null) enc.setBitrate(bitrateCap);
+                status(pos == 1 ? "已选 USB 无损模式（" + (bitrateCap / 1_000_000) + " Mbps）"
+                        : pos == 2 ? "已选 Wi-Fi 无线模式"
+                        : "已选自动识别（USB 优先）");
+            }
+            return;
         } else {
-            if (pos == lastQualityPos) return;
+            if (pos == lastQualityPos) {
+                programmaticQualityChange = false;
+                return;
+            }
+            if (!programmaticQualityChange) {
+                userSelectedQuality = true;
+            }
+            programmaticQualityChange = false;
             lastQualityPos = pos;
             requestedWidth = SIZES[pos];
             targetFps = FPS[pos];
-            videoBitrate = BITRATES[pos];
-            bitrateCap = BITRATES[pos];
+            bitrateCap = currentQualityBitrateCap();
+            videoBitrate = bitrateCap;
             previewDisabledForCompat = false;
         }
         restartCamera();
@@ -861,6 +1011,27 @@ public class MainActivity extends Activity
         rotationCode = ((r % 360) + 360) % 360 / 90;
     }
 
+    private Range<Integer> pickBestFpsRange(String camId, int desiredFps) {
+        try {
+            CameraCharacteristics cc = camManager.getCameraCharacteristics(camId);
+            Range<Integer>[] ranges = cc.get(
+                    CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES);
+            if (ranges == null) return null;
+            Range<Integer> bestRange = null;
+            int best = Integer.MAX_VALUE;
+            for (Range<Integer> r : ranges) {
+                int score = Math.abs(r.getUpper() - desiredFps) * 1000 - r.getLower();
+                if (score < best) {
+                    best = score;
+                    bestRange = r;
+                }
+            }
+            return bestRange;
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
     private void createSession() {
         final int myGen = cameraGeneration;
         final CameraDevice device = cameraDevice;
@@ -870,13 +1041,19 @@ public class MainActivity extends Activity
             return; // 等 onSurfaceTextureAvailable 就绪后自动触发
         }
 
+        final Range<Integer> chosenFpsRange = pickBestFpsRange(cameraId, targetFps);
+        effectiveFps = chosenFpsRange != null
+                ? Math.min(targetFps, chosenFpsRange.getUpper())
+                : Math.min(targetFps, 30);
+
         // 1) 先尝试起硬件 H.264 编码器；高分辨率不支持时先降档，仍不支持再回退 JPEG
         Surface encoderSurface = null;
         if (useH264) {
             try {
                 H264Encoder old = h264;
                 if (old != null) old.stop();
-                H264Encoder enc = new H264Encoder(previewW, previewH, targetFps, videoBitrate);
+                H264Encoder enc = new H264Encoder(
+                        previewW, previewH, effectiveFps, videoBitrate, isUsbTarget());
                 enc.start(this::onEncodedFrame);
                 h264 = enc;
                 encoderSurface = enc.getSurface();
@@ -998,28 +1175,9 @@ public class MainActivity extends Activity
                                     b.set(CaptureRequest.JPEG_QUALITY, (byte) 75);
                                 }
                                 reqBuilder = b;
-                                // 优先选 upper 最接近 targetFps 且 lower 最高的帧率档（如 [30,30] > [7,30]）
-                                Range<Integer> fpsRange = null;
-                                try {
-                                    CameraCharacteristics cc =
-                                            camManager.getCameraCharacteristics(cameraId);
-                                    Range<Integer>[] ranges = cc.get(
-                                            CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES);
-                                    if (ranges != null) {
-                                        int best = Integer.MAX_VALUE;
-                                        for (Range<Integer> r : ranges) {
-                                            int score = Math.abs(r.getUpper() - targetFps) * 1000
-                                                    - r.getLower();
-                                            if (score < best) {
-                                                best = score;
-                                                fpsRange = r;
-                                            }
-                                        }
-                                    }
-                                } catch (Exception ignored) {
-                                }
-                                if (fpsRange != null) {
-                                    b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange);
+                                // 优先选 upper 最接近 targetFps 且 lower 最高的帧率档（如 [30,30] / [60,60]）
+                                if (chosenFpsRange != null) {
+                                    b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, chosenFpsRange);
                                 }
                                 if (myGen != cameraGeneration) {
                                     s.close();
@@ -1035,7 +1193,7 @@ public class MainActivity extends Activity
                                 }
                                 status(h264Mode
                                         ? "就绪（H.264 " + previewW + "x" + previewH
-                                          + "@" + targetFps + "），等待推流"
+                                          + "@" + effectiveFps + "），等待推流"
                                         : "就绪（JPEG 回退），等待推流");
                                 // 看门狗：3 秒内一帧都没来，自动降档或切无预览兼容模式
                                 bgHandler.postDelayed(() -> {
@@ -1099,7 +1257,7 @@ public class MainActivity extends Activity
     private void onEncodedFrame(byte[] data, boolean keyframe) {
         markFrameArrived();
         if (!streaming) return;
-        sendEncoded(data);
+        sendEncoded(data, keyframe);
     }
 
     /** 解码 JPEG → 顺时针旋转 → 贴到 ImageView。跑在 bgHandler 线程上（仅 JPEG 回退模式使用）。 */
@@ -1157,65 +1315,80 @@ public class MainActivity extends Activity
     }
 
     /** H.264 码流（Annex-B），version=2 */
-    private void sendEncoded(byte[] data) {
-        if (!sending.compareAndSet(false, true)) return;
+    private void sendEncoded(byte[] data, boolean keyframe) {
         final int rot = manualRotation >= 0 ? manualRotation : rotationCode;
         final byte[] frame = buildFrame(2, rot, data);
-        dispatch(frame);
+        if (!sendQueue.offer(new FrameItem(frame, keyframe))) {
+            // 队列满说明链路拥塞：丢弃滞后帧；若当前不是关键帧则请求关键帧防花屏
+            sendQueue.clear();
+            if (keyframe) {
+                sendQueue.offer(new FrameItem(frame, true));
+            } else {
+                H264Encoder enc = h264;
+                if (enc != null) enc.requestKeyFrame();
+            }
+        }
     }
 
-    /** 推流前的参数集握手帧。绕开发送节流，保证一定比第一帧视频先到。 */
+    /** 推流前的参数集握手帧，放入同一发送队列保证严格先于首帧到达。 */
     private void sendConfig(byte[] cfg) {
         final int rot = manualRotation >= 0 ? manualRotation : rotationCode;
         final byte[] frame = buildFrame(2, rot, cfg);
-        executor.execute(() -> {
-            try {
-                if (ws != null && ws.isConnected()) ws.sendBinary(frame);
-            } catch (Exception e) {
-                Log.d(TAG, "config send: " + e.getMessage());
-            }
-        });
+        sendQueue.offer(new FrameItem(frame, true));
     }
 
     /** JPEG 帧，version=1（回退路径 / 网页版兼容） */
     private void sendJpeg(byte[] jpeg, int rot) {
-        if (!sending.compareAndSet(false, true)) return;
-        dispatch(buildFrame(1, rot, jpeg));
+        final byte[] frame = buildFrame(1, rot, jpeg);
+        if (!sendQueue.offer(new FrameItem(frame, true))) {
+            sendQueue.poll();
+            sendQueue.offer(new FrameItem(frame, true));
+        }
     }
 
-    private void dispatch(byte[] frame) {
-        executor.execute(() -> {
-            try {
-                if (ws != null && ws.isConnected()) ws.sendBinary(frame);
-                // 发送是在 socket 上阻塞写的，这里的统计反映真实网络吞吐
-                sendFrames++;
-                sendBytesWindow += frame.length;
-                long now = System.currentTimeMillis();
-                if (sendWindowStart == 0) sendWindowStart = now;
-                if (now - sendWindowStart >= 1000) {
-                    long dt = now - sendWindowStart;
-                    sendFps = (int) (sendFrames * 1000L / dt);
-                    sendMbps = sendBytesWindow * 8000.0 / dt / 1e6;
-                    sendFrames = 0;
-                    sendBytesWindow = 0;
-                    sendWindowStart = now;
-                    adaptBitrate();
-                    refreshOrientationText();
+    private void startSenderLoop() {
+        Thread prev = senderThread;
+        if (prev != null) prev.interrupt();
+        Thread t = new Thread(() -> {
+            while (streaming) {
+                FrameItem item;
+                try {
+                    item = sendQueue.poll(200, TimeUnit.MILLISECONDS);
+                } catch (InterruptedException e) {
+                    break;
                 }
-            } catch (Exception e) {
-                Log.d(TAG, "send: " + e.getMessage());
-            } finally {
-                sending.set(false);
+                if (item == null) continue;
+                try {
+                    WsClient client = ws;
+                    if (client != null && client.isConnected()) {
+                        client.sendBinary(item.data);
+                    }
+                    sendFrames++;
+                    sendBytesWindow += item.data.length;
+                    long now = System.currentTimeMillis();
+                    if (sendWindowStart == 0) sendWindowStart = now;
+                    if (now - sendWindowStart >= 1000) {
+                        long dt = now - sendWindowStart;
+                        sendFps = (int) (sendFrames * 1000L / dt);
+                        sendMbps = sendBytesWindow * 8000.0 / dt / 1e6;
+                        sendFrames = 0;
+                        sendBytesWindow = 0;
+                        sendWindowStart = now;
+                        adaptBitrate();
+                        refreshOrientationText();
+                    }
+                } catch (Exception e) {
+                    Log.d(TAG, "send: " + e.getMessage());
+                }
             }
-        });
+        }, "ws-sender");
+        t.setDaemon(true);
+        senderThread = t;
+        t.start();
     }
 
     /**
-     * 自适应码率。H.264 的码率可以运行时调整，比改 JPEG 画质平滑得多。
-     *
-     * <p>判断依据是「发送帧率 vs 采集帧率」——发送是在 socket 上阻塞写的，
-     * 网络一慢 sendBinary 就写不动，sending 一直是 true，后续帧被丢弃，
-     * 于是 sendFps 明显低于 currentFps。这正是带宽不足的信号。
+     * 自适应码率。USB 模式下保底不低于 8 Mbps，Wi-Fi 模式下按带宽自动降档保流畅。
      */
     private void adaptBitrate() {
         H264Encoder enc = h264;
@@ -1232,7 +1405,9 @@ public class MainActivity extends Activity
         int snd = sendFps;
         if (cap < 5) return; // 采集本身就不稳，别乱调
 
-        int minBr = Math.max(400_000, bitrateCap / 8);
+        int minBr = activeTransportIsUsb
+                ? Math.max(8_000_000, bitrateCap / 2)
+                : Math.max(400_000, bitrateCap / 8);
         int br = enc.getBitrate();
         if (snd * 5 < cap * 4 && br > minBr) {
             br = Math.max(minBr, br * 3 / 4);      // 发送不到采集的 80%，降 25%
@@ -1250,25 +1425,33 @@ public class MainActivity extends Activity
         if (streaming) {
             stopStream();
         } else {
+            final int mode = connMode;
+            final boolean useUsb = (mode == 1) || (mode == 0 && usbAvailable);
             final String ip = ipEdit.getText().toString().trim();
-            if (ip.isEmpty()) {
-                Toast.makeText(this, "请填写电脑 IP（通常会自动获取）", Toast.LENGTH_SHORT).show();
+            if (!useUsb && ip.isEmpty()) {
+                Toast.makeText(this, "请填写电脑 IP，或用 USB 数据线连接", Toast.LENGTH_SHORT).show();
                 return;
             }
+            final String targetHost = useUsb ? "127.0.0.1" : ip;
+            final String wsPath = "/ws/phone?transport="
+                    + (useUsb ? "usb&profile=lossless" : "wifi&profile=standard")
+                    + "&fps=" + effectiveFps;
+            final int desiredBr = (useUsb ? USB_BITRATES : WIFI_BITRATES)[lastQualityPos];
+
             connectBtn.setEnabled(false);
-            status("正在连接 " + ip + " …");
+            status(useUsb ? "正在建立 USB 无损直连…" : "正在连接 " + targetHost + " …");
             executor.execute(() -> {
                 try {
                     WsClient client = new WsClient();
-                    client.connect(ip, 8080, 4000);
+                    client.connect(targetHost, 8080, wsPath, 4000);
                     ws = client;
-                    streaming = true;
-                    StreamService.start(MainActivity.this);
+                    activeTransportIsUsb = useUsb;
+                    bitrateCap = desiredBr;
+                    videoBitrate = desiredBr;
+                    sendQueue.clear();
                     H264Encoder enc = h264;
                     if (enc != null) {
-                        // 先单独送一份 SPS/PPS：解码器拿到参数集之前，任何 slice 都会
-                        // 被 ffmpeg 判为 InvalidData，而电脑端只会显示 0 fps、不报错。
-                        // 参数集只有几十字节，单独发不会影响带宽，也不依赖关键帧时机。
+                        enc.setBitrate(desiredBr);
                         byte[] cfg = enc.getConfig();
                         if (cfg != null && cfg.length > 0) {
                             Log.d(TAG, "推流前先发送 SPS/PPS " + cfg.length + " 字节");
@@ -1276,15 +1459,17 @@ public class MainActivity extends Activity
                         } else {
                             Log.w(TAG, "没有拿到 SPS/PPS，电脑端可能无法解码");
                         }
-                        // 让编码器立刻吐一个关键帧，电脑端能马上出画面
-                        enc.requestKeyFrame();
                     }
+                    streaming = true;
+                    StreamService.start(MainActivity.this);
+                    if (enc != null) enc.requestKeyFrame();
+                    startSenderLoop();
                     runOnUiThread(() -> {
                         connectBtn.setText("停止推流");
                         connectBtn.setEnabled(true);
                     });
                     refreshOrientationText();
-                    status("推流中 → " + ip + ":8080");
+                    status((useUsb ? "USB 无损推流中" : "Wi-Fi 推流中") + " → " + targetHost + ":8080");
                 } catch (Exception e) {
                     final String raw = e.getMessage() == null ? "" : e.getMessage();
                     final boolean unreachable = raw.contains("failed to connect")
@@ -1292,10 +1477,15 @@ public class MainActivity extends Activity
                             || raw.contains("Connection refused");
                     runOnUiThread(() -> {
                         connectBtn.setEnabled(true);
-                        if (unreachable) {
+                        if (useUsb) {
+                            Toast.makeText(MainActivity.this,
+                                    "未检测到 USB 隧道，请确认开启 USB 调试且电脑端已启动",
+                                    Toast.LENGTH_LONG).show();
+                            status("USB 连接失败：请插好数据线、开启「USB 调试」并运行电脑端\n原始错误：" + raw);
+                        } else if (unreachable) {
                             Toast.makeText(MainActivity.this,
                                     "连不上电脑，请检查电脑端程序是否在运行", Toast.LENGTH_LONG).show();
-                            status("连接失败：连不上 " + ip + ":8080\n"
+                            status("连接失败：连不上 " + targetHost + ":8080\n"
                                     + "① 电脑上运行 start.bat（新版启动后服务自动就绪）\n"
                                     + "② 电脑防火墙允许 Python 访问网络\n"
                                     + "③ 手机和电脑在同一 Wi-Fi，且没开 VPN/访客网络隔离\n"
@@ -1312,13 +1502,19 @@ public class MainActivity extends Activity
 
     private void stopStream() {
         streaming = false;
+        activeTransportIsUsb = false;
         StreamService.stop(this);
+        Thread st = senderThread;
+        senderThread = null;
+        if (st != null) st.interrupt();
+        sendQueue.clear();
         sendFps = 0;
         sendFrames = 0;
         sendBytesWindow = 0;
         sendWindowStart = 0;
         sendMbps = 0;
         adaptAt = 0;
+        bitrateCap = currentQualityBitrateCap();
         videoBitrate = bitrateCap;
         H264Encoder enc = h264;
         if (enc != null) enc.setBitrate(bitrateCap);
